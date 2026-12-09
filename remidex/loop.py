@@ -121,6 +121,7 @@ def sync_game(site, state):
         cards = fresh if cards_status == 200 and isinstance(fresh, dict) else cards
     if (game.get("inventory") or {}) != ((saved.get("game") or {}).get("inventory") or {}):
         state["craft_check_at"] = 0  # the bag changed: see what that makes possible now
+        write_json(STATE_FILE, state)
     without_timers = lambda g: {k: v for k, v in g.items() if k != "cooldowns"}  # noqa: E731  (they count down on their own)
     if without_timers(game) == without_timers(saved.get("game") or {}) and cards == saved.get("cards"):
         return  # nothing's changed: nothing to save, and nothing for the dashboard to redraw

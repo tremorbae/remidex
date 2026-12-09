@@ -117,6 +117,7 @@ from remidex.beetle import (  # noqa: F401
 )
 from remidex.craft import (  # noqa: F401
     CRAFT_NOW_FILE,
+    CRAFT_RETRY,
     FOR_GOOD,
     PURPLE_OFF,
     beetlecraft,

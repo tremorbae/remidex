@@ -225,4 +225,51 @@ ok(not any(fresh["beetleboy"].values()) and not any(fresh[k] for k in ("pokes", 
 ok(not browser.first_sign_in_defaults() and pb.read_json(pb.OVERRIDES_FILE) and not fresh["beetleboy"]["beetleHunt"], "someone who's been here keeps what they set")
 support.patch(OVERRIDES_FILE=tmp / "nothing_picked.json")
 ok(all(pb.load_settings()[k] for k in ("pokes", "view_profiles", "tin_hammer")), "with nothing picked (someone from before the switches started off), they stay on")
+# ---- craft retries & wakeups: transient 429 doesn't freeze crafting for 15 minutes
+class RateLimitedCraftSite(CraftSite):
+    def signed_api(self, method, path, body=None):
+        self.crafts += 1
+        return 429, {"error": "Too many requests"}
+
+
+class Cards429Site(CraftSite):
+    def api(self, method, path, body=None):
+        if path == "/api/beetle/cards":
+            return 429, {"error": "rate limited"}
+        return super().api(method, path, body)
+
+
+class User429Site(CraftSite):
+    def api(self, method, path, body=None):
+        return (429, {"error": "rate limited"}) if path == "/api/beetle/user" else super().api(method, path, body)
+
+
+pb.write_json(pb.GAME_FILE, {}); pb.write_json(pb.OVERRIDES_FILE, {}); pb.write_json(pb.STATE_FILE, {})
+rl_state = {"handle": "me"}
+now0 = time.time()
+pb.beetlecraft(RateLimitedCraftSite("SUCCESS"), rl_state, settings)
+ok(now0 < rl_state["craft_check_at"] <= now0 + pb.CRAFT_RETRY + 5,
+   f"429 during craft retries in ~{pb.CRAFT_RETRY}s instead of 15 minutes ({rl_state['craft_check_at'] - now0:.1f}s)")
+
+pb.write_json(pb.GAME_FILE, {"game": {}, "cards": cards})
+pb.write_json(pb.STATE_FILE, {})
+cached_site = Cards429Site("SUCCESS")
+pb.beetlecraft(cached_site, {"handle": "me"}, settings)
+ok(cached_site.crafts >= 1, f"429 on /api/beetle/cards falls back to cached cards ({cached_site.crafts} crafts)")
+
+u429_state = {"handle": "me"}
+now1 = time.time()
+pb.beetlecraft(User429Site("SUCCESS"), u429_state, settings)
+ok(now1 < u429_state["craft_check_at"] <= now1 + pb.CRAFT_RETRY + 5
+   and pb.read_json(pb.STATE_FILE).get("craft_check_at") == u429_state["craft_check_at"],
+   f"429 on /api/beetle/user retries in ~{pb.CRAFT_RETRY}s and saves state ({u429_state['craft_check_at'] - now1:.1f}s)")
+
+# ---- changing locked or hammer_timing wakes up crafting right away instead of waiting out craft_check_at
+pb.write_json(pb.GAME_FILE, {}); pb.write_json(pb.OVERRIDES_FILE, {})
+wake_state = {"handle": "me"}
+pb.beetlecraft(CraftSite("UNLUCKY_ROLL"), wake_state, {**settings, "locked": ["pollen_rare"]})
+wake_state["craft_check_at"] = time.time() + 900
+unlock_site = CraftSite("SUCCESS")
+pb.beetlecraft(unlock_site, wake_state, {**settings, "locked": []})
+ok(unlock_site.crafts >= 1, f"unlocking an item wakes crafting immediately ({unlock_site.crafts} crafts)")
 ok.done()

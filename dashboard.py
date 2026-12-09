@@ -1780,6 +1780,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 start_task(overrides, "quest", {"quest": quest, "again": again})
         bot.write_json(bot.OVERRIDES_FILE, overrides)
+        craft_switch = self.path == "/api/switch" and request.get("action") in ("junk_cubes", "tin_hammer")
+        if craft_switch or self.path in ("/api/hammers", "/api/pause", "/api/lock", "/api/sacrifice", "/api/step", "/api/queue", "/api/make", "/api/goal"):
+            with bot.editing(bot.STATE_FILE):
+                st = bot.read_json(bot.STATE_FILE)
+                if st.get("craft_check_at", 0) > time.time():
+                    st["craft_check_at"] = 0
+                    bot.write_json(bot.STATE_FILE, st)
         self.answer_settings()
 
     def chat_attach(self):

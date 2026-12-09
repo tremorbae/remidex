@@ -6,6 +6,7 @@ from remidex.core import (
     APP_DIR,
     ASSEMBLE,
     BEETLE_RETRY,
+    GAME_FILE,
     HAMMERS,
     JUNK_CUBE_CRAFT,
     KEY,
@@ -52,6 +53,7 @@ CRAFTS_PER_RUN = 8
 CRAFT_GAP = 5  # seconds counted down before each craft, on the craft screen's little status screen (a pause meanwhile stops it)
 CRAFT_NOW_FILE = APP_DIR / "craft_now.json"  # what crafting is doing this moment, for that little screen
 CRAFT_CHECK = 15 * 60  # with nothing to craft, look again this often (hunts and claims bring new items)
+CRAFT_RETRY = 30  # after a rate limit or load/craft hiccup, try again shortly instead of waiting 15 minutes
 FOR_GOOD = 3650 * 86400  # a recipe the game says doesn't exist ("NOTHING HAPPENED") is switched off this long
 PURPLE_OFF = "purple sacrifice"  # in craft_off: until when Purple Beetles aren't offered as a sacrifice (the game refused one)
 
@@ -224,6 +226,15 @@ def stop_run(state):
     write_json(STATE_FILE, state)
 
 
+def _get_json(site, path):
+    """Fetches JSON from site, refreshing auth on 401 when the client supports it."""
+    status, data = site.api("GET", path)
+    if status == 401 and hasattr(site, "restore_sign_in"):
+        site.restore_sign_in()
+        status, data = site.api("GET", path)
+    return status, data
+
+
 def beetlecraft(site, state, settings):
     """Crafts toward the Auto make or quest picked on the dashboard (see craft_candidates), up to CRAFTS_PER_RUN times in
     a row, each after a CRAFT_GAP countdown (see count_down), and logs each one. With neither picked it only reads the
@@ -231,17 +242,22 @@ def beetlecraft(site, state, settings):
     so it starts again with what's picked now."""
     saved = stamp(OVERRIDES_FILE)  # (the settings were read just before)
     picks = [settings.get("goal"), settings.get("goal_again"), settings.get("goal_set_at"), settings.get("goal_paused"), settings.get("junk_cubes"), settings.get("tin_hammer"),
-             (settings.get("make") or {}).get("set_at"), (settings.get("make") or {}).get("paused"), settings.get("sacrifice"),
-             settings.get("hammer_order"), settings.get("hammer_limits"), settings.get("hammer_off"), settings.get("steps")]
+             (settings.get("make") or {}).get("set_at"), (settings.get("make") or {}).get("recipe"), (settings.get("make") or {}).get("paused"),
+             settings.get("sacrifice"), settings.get("locked"), settings.get("hammer_order"), settings.get("hammer_limits"), settings.get("hammer_off"), settings.get("hammer_timing"), settings.get("steps")]
     picked = state.get("craft_picks") != picks  # a quest, Auto make, pause or hammer setting was picked on the dashboard: look now
     state["craft_picks"] = picks
     if not picked and time.time() < state.get("craft_check_at", 0):
         return
-    status, game = site.api("GET", "/api/beetle/user")
-    cards_status, cards = site.api("GET", "/api/beetle/cards")
+    status, game = _get_json(site, "/api/beetle/user")
+    cards_status, cards = _get_json(site, "/api/beetle/cards")
+    if cards_status != 200 or not isinstance(cards, dict):
+        cached_cards = (read_json(GAME_FILE) or {}).get("cards")
+        if isinstance(cached_cards, dict) and cached_cards:
+            cards_status, cards = 200, cached_cards
     if status != 200 or cards_status != 200 or not isinstance(game, dict) or not isinstance(cards, dict):
         log(f"BeetleCraft: couldn't load the game (HTTP {status}/{cards_status}).")
-        state["craft_check_at"] = time.time() + BEETLE_RETRY
+        state["craft_check_at"] = time.time() + CRAFT_RETRY
+        write_json(STATE_FILE, state)
         return
     save_game(game, cards, outside=True)
     book = recipe_book()[0]
@@ -262,7 +278,7 @@ def beetlecraft(site, state, settings):
             _, after, error = beetle_action(site, "unlockCraftingSlot3")
             if error:
                 log(f"BeetleCraft: couldn't unlock slot 3 ({error}).")
-                next_check = BEETLE_RETRY
+                next_check = CRAFT_RETRY
                 break
             game = after or {**game, "crafting_slot3_unlocked": True}
             log("BeetleCraft: unlocked crafting slot 3 with the BeetleBoy Key.")
@@ -304,11 +320,13 @@ def beetlecraft(site, state, settings):
             log(f"BeetleCraft: {what}: you can only own one of that; skipping it for a day.")
         else:
             log(f"BeetleCraft: {what} failed ({body.get('error') or message or f'HTTP {status}'}); trying again later.")
+            purple_switched = False
             if sacrifice == PURPLE and 400 <= status < 500 and status not in (401, 429):  # the game wouldn't take a Purple Beetle:
                 off[PURPLE_OFF] = time.time() + 86400  # Green ones only for a day, so crafting doesn't stall on it
+                purple_switched = True
                 log("BeetleCraft: Purple Beetles won't be sacrificed for a day; " + ("smashes wait meanwhile (Crafting Beetles is set to Purple)."
                     if settings.get("sacrifice") == PURPLE else "low-odds smashes use Green ones meanwhile."))
-            next_check = BEETLE_RETRY
+            next_check = CRAFT_RETRY if (status in (0, 401, 429) or status >= 500 or purple_switched) else BEETLE_RETRY
             break
         log_screen(bag, cards, mode, items, hammer, body, sacrifice)
         game = body["user"] if isinstance(body.get("user"), dict) else game
