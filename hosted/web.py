@@ -42,6 +42,7 @@ os.environ.setdefault("REMIDEX_ADDRESS", "https://remidex.xyz")
 os.environ.pop("REMIDEX_HOME", None)  # (the website's own folder is DATA/site: see remidex/places.py)
 sys.path.insert(0, str(ROOT))
 import dashboard  # noqa: E402  (the website's logo and fonts, made as each dashboard makes them)
+import store  # noqa: E402
 from remidex import loop, recipes, social  # noqa: E402
 from remidex.core import editing, log, read_json, write_json  # noqa: E402
 from remidex.places import SHARED_DIR, USERS_DIR, homes  # noqa: E402
@@ -68,6 +69,8 @@ INVITES = set()  # the invite cache (env + Neon); mutated in place
 INVITE_DETAILS = {}  # handle -> {"code": str or None}
 INVITE_CODES = {}  # code.upper() -> handle.lower()
 _db = None  # Neon connection, lazy
+_db_lock = threading.RLock()
+_synced_hashes = {}  # key -> sha256 of last synced JSON payload
 
 
 def env_invites():
@@ -105,27 +108,213 @@ def db_connect():
 
 
 def ensure_invites_table():
-    """Create the invites table in Neon if it isn't there yet, and ensure code column exists."""
+    """Create Neon tables (invites, sessions, user_state, shared_state) if they aren't there yet."""
     global _db
-    db = db_connect()
-    if not db:
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            return
+        try:
+            with db.cursor() as cur:
+                cur.execute("""CREATE TABLE IF NOT EXISTS invites (
+                    handle TEXT PRIMARY KEY,
+                    code TEXT,
+                    added_at TIMESTAMPTZ DEFAULT NOW()
+                )""")
+                cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS code TEXT")
+                cur.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    handle TEXT NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL,
+                    seen_at DOUBLE PRECISION NOT NULL
+                )""")
+                cur.execute("""CREATE TABLE IF NOT EXISTS user_state (
+                    handle TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                )""")
+                cur.execute("""CREATE TABLE IF NOT EXISTS shared_state (
+                    key TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                )""")
+            db.commit()
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _db = None
+            log(f"Website: couldn't create/update Neon tables ({type(e).__name__}: {e}).")
+
+
+def collect_user_snapshot(home):
+    """Collects essential persistent files + daily history for one user's home folder."""
+    db_path = home / "remidex.db"
+    snap = store.export_snapshot(db_path) if db_path.exists() else {}
+    return {
+        "cookies": read_json(home / "cookies.json"),
+        "overrides": read_json(home / "overrides.json"),
+        "state": read_json(home / "state.json"),
+        "quests": read_json(home / "dashboard" / "quests.json"),
+        "daily": snap.get("daily") or [],
+        "streak": snap.get("streak"),
+    }
+
+
+def apply_user_snapshot(home, data):
+    """Writes missing/empty user state files from a Neon snapshot into home (non-destructive if already on disk)."""
+    if not isinstance(data, dict):
+        return False
+    restored = False
+    home.mkdir(parents=True, exist_ok=True)
+    for name, rel in (("cookies", home / "cookies.json"), ("overrides", home / "overrides.json"),
+                      ("state", home / "state.json"), ("quests", home / "dashboard" / "quests.json")):
+        val = data.get(name)
+        if isinstance(val, dict) and val and not rel.exists():
+            write_json(rel, val)
+            restored = True
+    if (data.get("daily") or data.get("streak") is not None) and not (home / "remidex.db").exists():
+        store.import_snapshot(data, home / "remidex.db")
+        restored = True
+    return restored
+
+
+def sync_user_to_db(home):
+    """Syncs one user's essential files and history to Neon when changed."""
+    global _db
+    if not DATABASE_URL or not home.is_dir():
+        return
+    handle = home.name
+    if not HANDLE.fullmatch(handle):
         return
     try:
-        with db.cursor() as cur:
-            cur.execute("""CREATE TABLE IF NOT EXISTS invites (
-                handle TEXT PRIMARY KEY,
-                code TEXT,
-                added_at TIMESTAMPTZ DEFAULT NOW()
-            )""")
-            cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS code TEXT")
-        db.commit()
-    except Exception as e:
+        raw = json.dumps(collect_user_snapshot(home), sort_keys=True)
+    except Exception:
+        return
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    if _synced_hashes.get(f"user:{handle}") == digest:
+        return
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            return
         try:
-            db.rollback()
-        except Exception:
-            pass
-        _db = None
-        log(f"Website: couldn't create/update invites table ({type(e).__name__}: {e}).")
+            with db.cursor() as cur:
+                cur.execute("""INSERT INTO user_state (handle, payload, updated_at)
+                               VALUES (%s, %s, NOW())
+                               ON CONFLICT (handle) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()""",
+                            (handle, raw))
+            db.commit()
+            _synced_hashes[f"user:{handle}"] = digest
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _db = None
+            log(f"Website: couldn't sync ~{handle} to Neon ({type(e).__name__}: {e}).")
+
+
+def sync_shared_to_db():
+    """Syncs shared recipe stats & removed recipes to Neon when changed."""
+    global _db
+    if not DATABASE_URL:
+        return
+    items = {}
+    for key, path in (("craft_stats", recipes.CRAFT_STATS_FILE), ("removed_recipes", recipes.REMOVED_FILE)):
+        if path.exists():
+            data = read_json(path)
+            if isinstance(data, dict) and data:
+                raw = json.dumps(data, sort_keys=True)
+                digest = hashlib.sha256(raw.encode()).hexdigest()
+                if _synced_hashes.get(f"shared:{key}") != digest:
+                    items[key] = (raw, digest)
+    if not items:
+        return
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            return
+        try:
+            with db.cursor() as cur:
+                for key, (raw, _) in items.items():
+                    cur.execute("""INSERT INTO shared_state (key, payload, updated_at)
+                                   VALUES (%s, %s, NOW())
+                                   ON CONFLICT (key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()""",
+                                (key, raw))
+            db.commit()
+            for key, (_, digest) in items.items():
+                _synced_hashes[f"shared:{key}"] = digest
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _db = None
+            log(f"Website: couldn't sync shared state to Neon ({type(e).__name__}: {e}).")
+
+
+def restore_all_from_db():
+    """Restores sessions, user folders, and shared recipe state from Neon on ephemeral container startup."""
+    global _db
+    if not DATABASE_URL:
+        return
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            return
+        try:
+            with db.cursor() as cur:
+                cur.execute("SELECT token_hash, handle, created_at, seen_at FROM sessions WHERE seen_at > %s", (time.time() - SESSION_FOR,))
+                db_sessions = cur.fetchall()
+                cur.execute("SELECT handle, payload FROM user_state")
+                db_users = cur.fetchall()
+                cur.execute("SELECT key, payload FROM shared_state")
+                db_shared = cur.fetchall()
+        except Exception as e:
+            _db = None
+            log(f"Website: couldn't restore state from Neon ({type(e).__name__}: {e}).")
+            return
+
+    if db_sessions:
+        saved = read_json(SESSIONS_FILE)
+        known = {k: v for k, v in saved.items() if isinstance(v, dict) and isinstance(v.get("handle"), str)}
+        merged = False
+        for token_hash, handle, created_at, seen_at in db_sessions:
+            if token_hash not in known or seen_at > known[token_hash].get("seen", 0):
+                known[token_hash] = {"handle": handle, "at": float(created_at), "seen": float(seen_at)}
+                merged = True
+        if merged:
+            write_json(SESSIONS_FILE, known)
+
+    restored_users = 0
+    for handle, payload in db_users:
+        if not isinstance(handle, str) or not HANDLE.fullmatch(handle):
+            continue
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            continue
+        if apply_user_snapshot(USERS_DIR / handle, data):
+            restored_users += 1
+        _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    shared_paths = {"craft_stats": recipes.CRAFT_STATS_FILE, "removed_recipes": recipes.REMOVED_FILE}
+    for key, payload in db_shared:
+        path = shared_paths.get(key)
+        if not path or path.exists():
+            continue
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data:
+            write_json(path, data)
+            _synced_hashes[f"shared:{key}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    if restored_users or db_sessions:
+        log(f"Website: restored {restored_users} user(s) and {len(db_sessions)} session(s) from Neon.")
 
 
 def load_invites_from_disk():
@@ -372,11 +561,14 @@ def is_admin(handle):
 
 
 def _invite_refresh_loop():
-    """Re-fetch invites from Neon every INVITE_REFRESH seconds."""
+    """Re-fetch invites and sync user/shared state to Neon every INVITE_REFRESH seconds."""
     while True:
         try:
             time.sleep(INVITE_REFRESH)
             refresh_invites()
+            for home in homes():
+                sync_user_to_db(home)
+            sync_shared_to_db()
         except Exception as e:
             log(f"Website: invite refresh loop: {type(e).__name__}: {e}")
 
@@ -444,32 +636,87 @@ class Sessions:
     def save(self):
         write_json(self.path, self.known)
 
+    @staticmethod
+    def _db_upsert(token_hash, entry):
+        global _db
+        if not DATABASE_URL:
+            return
+        with _db_lock:
+            db = db_connect()
+            if not db:
+                return
+            try:
+                with db.cursor() as cur:
+                    cur.execute("""INSERT INTO sessions (token_hash, handle, created_at, seen_at)
+                                   VALUES (%s, %s, %s, %s)
+                                   ON CONFLICT (token_hash) DO UPDATE SET seen_at = EXCLUDED.seen_at""",
+                                (token_hash, entry["handle"], entry["at"], entry["seen"]))
+                db.commit()
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _db = None
+
+    @staticmethod
+    def _db_delete(keys):
+        global _db
+        if not DATABASE_URL or not keys:
+            return
+        with _db_lock:
+            db = db_connect()
+            if not db:
+                return
+            try:
+                with db.cursor() as cur:
+                    cur.execute("DELETE FROM sessions WHERE token_hash = ANY(%s)", (list(keys),))
+                db.commit()
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _db = None
+
     def new(self, handle):
         token = secrets.token_urlsafe(32)
+        k = self.key(token)
+        entry = {"handle": handle, "at": time.time(), "seen": time.time()}
         with self.lock:
-            self.known[self.key(token)] = {"handle": handle, "at": time.time(), "seen": time.time()}
+            self.known[k] = entry
             self.save()
+        self._db_upsert(k, entry)
         return token
 
     def who(self, token):
         """Whose sign-in token is (their handle), or None."""
         if not token or len(token) > 100:
             return None
+        k = self.key(token)
+        updated = None
         with self.lock:
-            entry = self.known.get(self.key(token))
+            entry = self.known.get(k)
             if not entry or time.time() - entry["seen"] > SESSION_FOR:
                 return None
             if time.time() - entry["seen"] > 3600:  # (noted at most hourly)
                 entry["seen"] = time.time()
                 self.save()
-            return entry["handle"]
+                updated = dict(entry)
+            handle = entry["handle"]
+        if updated:
+            self._db_upsert(k, updated)
+        return handle
 
     def drop(self, token=None, handle=None):
         """Ends one sign-in (token), or every one someone has (handle)."""
         with self.lock:
-            for key in [k for k, v in self.known.items() if (token and k == self.key(token)) or (handle and v["handle"] == handle)]:
+            gone = [k for k, v in self.known.items() if (token and k == self.key(token)) or (handle and v["handle"] == handle)]
+            for key in gone:
                 del self.known[key]
             self.save()
+        if gone:
+            self._db_delete(gone)
 
     def tidy(self):
         with self.lock:
@@ -478,6 +725,8 @@ class Sessions:
                 del self.known[key]
             if old:
                 self.save()
+        if old:
+            self._db_delete(old)
 
 
 class Desk:
@@ -606,8 +855,9 @@ class Scheduler(threading.Thread):
                     break
                 if home in self.rounds or home in self.held or not invited(home.name):  # (not invited: no rounds)
                     continue
+                always_on = loop.load_settings(home / "overrides.json").get("always_on")
                 look_file = home / "dashboard_open.json"
-                if look_file.exists() and not loop.someone_looking(look_file):
+                if not always_on and look_file.exists() and not loop.someone_looking(look_file):
                     continue  # app closed in browser: no rounds
                 try:
                     wanted = loop.round_wanted(home)
@@ -677,6 +927,7 @@ def welcome(run, handle):
             shutil.rmtree(run.home, ignore_errors=True)
     finally:
         scheduler.hold(home, False)
+    threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
     log(f"Website: ~{name} signed in{' for the first time' if new else ''}.")
     return home
 
@@ -923,9 +1174,6 @@ class Handler(BaseHTTPRequestHandler):
                     code_target = INVITE_CODES.get(provided_code, "")
                 if code_target:
                     target_handle = code_target
-            elif not target_handle and provided_code:
-                with _invites_lock:
-                    target_handle = INVITE_CODES.get(provided_code, "")
             if "*" not in INVITES and not (target_handle and invited(target_handle)):
                 return self.answer(403, b"RemiDex is invite-only right now")
             with _invites_lock:
@@ -1137,6 +1385,9 @@ class Handler(BaseHTTPRequestHandler):
             while chunk := answer.read1(1 << 16):  # (as it comes: the live connection never ends while the page is open)
                 self.wfile.write(chunk)
                 self.wfile.flush()
+            if (self.command == "POST" and answer.status < 400
+                    and self.path.split("?", 1)[0] in ("/api/switch", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/lock", "/api/sacrifice", "/api/step", "/api/restore")):
+                threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
         except (BrokenPipeError, ConnectionResetError):
             pass  # (client disconnected)
         except Exception as e:
@@ -1230,10 +1481,11 @@ def main():
     for folder in (DATA, USERS_DIR, SHARED_DIR, SIGNING_IN_DIR):
         folder.mkdir(parents=True, exist_ok=True)
     add_seed()
+    ensure_invites_table()  # make sure Neon tables exist (invites, sessions, user_state, shared_state)
+    restore_all_from_db()   # restore ephemeral disk state from Neon on cold start
     sessions = Sessions(SESSIONS_FILE)
     scheduler = Scheduler(rounds_most())
     scheduler.start()
-    ensure_invites_table()  # make sure the Neon invites table exists
     refresh_invites()  # load invites from Neon + disk + env var
     threading.Thread(target=social.watch_feed, daemon=True).start()
     threading.Thread(target=housekeeping, daemon=True).start()

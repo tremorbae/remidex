@@ -111,4 +111,22 @@ try:
     ok(False, "only a counter's name is accepted")
 except ValueError:
     ok(True, "only a counter's name is accepted")
+
+# export_snapshot / import_snapshot roundtrip with MAX counter merge
+snap_db = tmp / "snap.db"
+store.DB_FILE = snap_db
+db = store.connect(snap_db)
+store.add_days(db, {"2026-10-10": {"pokes": 5, "hunts": 2}})
+store.set_meta(db, "streak", 7)
+db.close()
+snap = store.export_snapshot(snap_db)
+restored_db = tmp / "restored.db"
+db2 = store.connect(restored_db)
+store.add_days(db2, {"2026-10-10": {"pokes": 3, "hunts": 4}})
+store.set_meta(db2, "streak", 4)
+db2.close()
+store.import_snapshot(snap, restored_db)
+store.DB_FILE = restored_db
+ok(store.totals()["pokes"] == 5 and store.totals()["hunts"] == 4 and store.streak() == 7,
+   f"import_snapshot preserves max counts and streak ({store.totals()}, streak={store.streak()})")
 ok.done()

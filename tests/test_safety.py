@@ -5,42 +5,56 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 import support
 pb = support.load()
 ok = support.Checks()
 import dashboard  # noqa: E402
 from remidex import browser  # noqa: E402
-from remidex.core import PlaywrightError  # noqa: E402
 
 tmp = Path(tempfile.mkdtemp())
 support.patch(OVERRIDES_FILE=tmp / "overrides.json", PROFILE_EDIT_FILE=tmp / "edit.json", STATE_FILE=tmp / "state.json",
               MY_ACHIEVEMENTS_FILE=tmp / "achievements.json")
 
 
-# ---- a request cut off by the page reloading: a read is asked again, a change never is
-class Page:
-    def __init__(self):
-        self.calls = 0
+# ---- a request cut off by a connection error: a read is asked again, a change never is
+class FakeResponse:
+    def __init__(self, body, status=200):
+        self._body = json.dumps(body).encode()
+        self.status = status
+        self.headers = None
 
-    def evaluate(self, script, args):
-        self.calls += 1
-        if self.calls == 1:
-            raise PlaywrightError("Execution context was destroyed, most likely because of a navigation")
-        return {"status": 200, "body": {"ok": True}}
+    def read(self):
+        return self._body
 
-    def wait_for_load_state(self, state):
-        pass
+    def __enter__(self):
+        return self
 
-    def wait_for_timeout(self, ms):
-        pass
+    def __exit__(self, *a):
+        return False
 
 
-site = browser.Site.__new__(browser.Site)
-site.page = Page()
-ok(site.api("GET", "/api/beetle/user") == (200, {"ok": True}) and site.page.calls == 2, "a read cut off by a reload is asked again")
-site.page = Page()
-ok(site.api("POST", "/api/beetle/action/craft", {}) == (0, None) and site.page.calls == 1, "a craft cut off by a reload is never sent again")
+real_urlopen = urllib.request.urlopen
+real_sleep = browser.time.sleep
+browser.time.sleep = lambda s: None
+try:
+    site = browser.Site(cookies_file=tmp / "cookies.json")
+    calls = [0]
+
+    def flaky_open(req, timeout=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError("connection reset")
+        return FakeResponse({"ok": True})
+
+    urllib.request.urlopen = flaky_open
+    ok(site.api("GET", "/api/beetle/user") == (200, {"ok": True}) and calls[0] == 2, "a read cut off by a connection error is asked again")
+    calls[0] = 0
+    ok(site.api("POST", "/api/beetle/action/craft", {}) == (0, None) and calls[0] == 1, "a craft cut off by a connection error is never sent again")
+finally:
+    urllib.request.urlopen = real_urlopen
+    browser.time.sleep = real_sleep
 
 # ---- a profile save doesn't touch overrides.json, so it can't undo a change the bot makes meanwhile
 pb.write_json(pb.STATE_FILE, {"handle": "me", "friends": []})

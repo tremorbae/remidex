@@ -838,6 +838,7 @@
               <button type="button" role="radio" data-beetle="purple" aria-label="Purple" title="Purple: every smash sacrifices a Purple Beetle"></button><i></i></div>
               <div class="k">Crafting Beetles</div><div class="v" id="sacBeetles">–</div><div class="s" id="sacSub">–</div></div>
             <div class="stat sw"><button class="auto" data-action="view_profiles" type="button" data-on="Automatic: the bot opens the profiles of people in the activity feed (RemiliaNET tells them you looked, and many look back). Click to stop." data-off="Off: the bot opens nobody's profile. Click to let it open the profiles of people in the activity feed (RemiliaNET tells them you looked)."><span>AUTO</span><i></i></button><div class="k">Viewed You</div><div class="v" id="views">–</div><div class="s" id="viewsSub">–</div></div>
+            <div class="stat sw"><button class="auto" data-action="always_on" type="button" data-on="24/7 mode on: your bot keeps running claims, hunts, crafts, and pokes even when this tab is closed. Click to run only while open." data-off="Tab-only mode: your bot pauses 30 seconds after you close this tab. Click to keep running 24/7."><span>AUTO</span><i></i></button><div class="k">Background 24/7</div><div class="v" id="alwaysOnVal">–</div><div class="s" id="alwaysOnSub">–</div></div>
           </div>
         </div>
       </section>
@@ -1033,7 +1034,7 @@ async function post(path, body) {
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
-const switches = s => ({...s.beetleboy, pokes: s.pokes, friend_requests: s.friend_requests, view_profiles: s.view_profiles, junk_cubes: s.junk_cubes, tin_hammer: s.tin_hammer});
+const switches = s => ({...s.beetleboy, pokes: s.pokes, friend_requests: s.friend_requests, view_profiles: s.view_profiles, junk_cubes: s.junk_cubes, tin_hammer: s.tin_hammer, always_on: s.always_on});
 function setSwitch(action, auto) { if (action in data.settings.beetleboy) data.settings.beetleboy[action] = auto; else data.settings[action] = auto; }
 
 function key(id, at, readyText, waitText) {
@@ -1117,6 +1118,8 @@ function render(full = true) {
   $("tin").textContent = (data.game?.tin_made ?? 0).toLocaleString(); $("tin").title = "Tin Hammers made, all time";
   sub("tinSub", st.tin_hammer ? "Auto on" : "Manual on", itemsByKey().hammer_t1?.count ? "1 on hand" : "None on hand");
   sub("viewsSub", st.view_profiles ? "Auto views on" : "Auto views off", `${(data.today.viewed_you ?? 0).toLocaleString()} today`);
+  $("alwaysOnVal").textContent = st.always_on ? "24/7" : "Tab";
+  sub("alwaysOnSub", st.always_on ? "Always-on background" : "Pauses when closed", st.always_on ? "Runs without browser" : "Browser open only");
   $("hunts").textContent = given.hunts.toLocaleString(); sub("huntsSub", "", `${(data.today.hunts ?? 0).toLocaleString()} today`);  // (today's count lines up with the others')
   $("crafts").textContent = given.crafts.toLocaleString(); sub("craftsSub", "", `${(data.today.crafts ?? 0).toLocaleString()} today`);
   const sac = st.sacrifice || "auto", greens = itemsByKey().green?.count || 0, purples = itemsByKey().purple?.count || 0;
@@ -1535,11 +1538,12 @@ function renderNotif() {
       return row;
     }) : [el("div", {className: "nothing", textContent: notesCleared ? "All cleared." : "No crafts yet."})]));
 }
-let me = null, meSig = "";  // your profile, live from RemiliaNET (see /api/me)
+let me = null, meSig = "", meSearch = null;  // your profile, live from RemiliaNET (see /api/me)
 async function loadMe(fresh = false) {
   try { me = await (await fetch(fresh ? "/api/me?fresh=1" : "/api/me", {cache: "no-store"})).json(); } catch { return; }
   if (me.pfp && $("pfp").getAttribute("src") !== me.pfp) $("pfp").src = me.pfp;  // your card's picture too, as it is on the site now
   if (me.name) $("name").textContent = me.name;
+  if (editing && meSearch) meSearch();
   renderProfile();
 }
 function renderProfile() {  // your picture and bio, centered, then your top 5 friends as RemiliaNET shows them
@@ -1568,13 +1572,41 @@ function renderProfile() {  // your picture and bio, centered, then your top 5 f
       : p.live ? "" : el("div", {className: "pd-handle", textContent: `RemiliaNET can't be reached right now: this is from ${p.fetched_at ? when(p.fetched_at) : "earlier"}.`}),
     profileButtons(p));
 }
-function profileButtons(p) {  // Edit profile, and Sign out: always in sight at the bottom of the menu (see .pd-foot)
+function profileButtons(p) {  // Edit profile, Backup/Restore, and Sign out: always in sight at the bottom of the menu (see .pd-foot)
   const buttons = [];
   if (p.handle) buttons.push(Object.assign(el("button", {type: "button", className: "makebtn plain", textContent: "✎ EDIT PROFILE"}), {onclick: () => { editing = true; profileEditor(); }}));
+  const backup = el("button", {type: "button", className: "makebtn plain", textContent: "⬇ BACKUP", title: "Download a JSON backup of your settings, quests, and history"});
+  backup.onclick = async () => {
+    backup.disabled = true;
+    try {
+      const r = await fetch("/api/backup", {cache: "no-store"});
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const blob = new Blob([await r.text()], {type: "application/json"});
+      const a = el("a", {href: URL.createObjectURL(blob), download: `remidex-backup-${p.handle || "account"}.json`});
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      editNote = ["ok", "✓ Downloaded backup JSON."]; meSig = ""; renderProfile();
+    } catch (err) { editNote = ["bad", `Couldn't export backup (${err.message}).`]; meSig = ""; renderProfile(); }
+    backup.disabled = false;
+  };
+  const restore = el("button", {type: "button", className: "makebtn plain", textContent: "⬆ RESTORE", title: "Restore settings, quests, and history from a JSON backup"});
+  const pick = el("input", {type: "file", accept: "application/json,.json", hidden: true});
+  pick.onchange = async () => {
+    const file = pick.files?.[0]; pick.value = "";
+    if (!file) return;
+    restore.disabled = true;
+    try {
+      const body = JSON.parse(await file.text());
+      const res = await post("/api/restore", body);
+      data.settings = res.settings || data.settings;
+      editNote = ["ok", "✓ Restored from backup."]; meSig = ""; renderProfile(); refresh();
+    } catch (err) { editNote = ["bad", `Couldn't restore backup (${err.message}).`]; meSig = ""; renderProfile(); }
+    restore.disabled = false;
+  };
+  restore.onclick = () => pick.click();
   const out = el("button", {type: "button", className: "makebtn plain", textContent: "SIGN OUT", title: "Signs you out of RemiDex in this browser. Your bot keeps running."});
   out.onclick = async () => { out.disabled = true; try { await post("/api/sign-out", {}); } catch {} location.replace("/"); };
-  buttons.push(out);
-  return el("div", {className: "pd-foot"}, editNote ? el("div", {className: `pd-msg ${editNote[0]}`, textContent: editNote[1]}) : "", el("div", {className: "pd-actions"}, ...buttons));
+  buttons.push(backup, restore, pick, out);
+  return el("div", {className: "pd-foot"}, editNote ? el("div", {className: `pd-msg ${editNote[0]}`, textContent: editNote[1]}) : "", el("div", {className: "pd-actions", style: "flex-wrap:wrap"}, ...buttons));
 }
 /* Editing your profile: name, bio and top 5 friends. Saving hands the change to the bot, which makes it on RemiliaNET
    with your sign-in (the dashboard has none) within seconds; the card shows how that went. */
@@ -1603,7 +1635,7 @@ function profileEditor() {
   }
   function search() {
     const t = find.value.trim().toLowerCase().replace(/^~/, "");
-    const found = t && !find.disabled ? (p.friends || []).filter(h => !picked.includes(h) && h.toLowerCase().includes(t)).slice(0, 8) : [];
+    const found = t && !find.disabled ? (me?.friends || []).filter(h => !picked.includes(h) && h.toLowerCase().includes(t)).slice(0, 8) : [];
     hits.replaceChildren(...found.map(h => {
       const row = el("div", {className: "pd-hit"}, pic(h), el("span", {}, ...tildeName(h)));
       row.onclick = () => { picked.push(h); find.value = ""; draw(); find.focus(); };
@@ -1611,6 +1643,7 @@ function profileEditor() {
     }), ...(t && !found.length && !find.disabled ? [el("div", {className: "pd-hit", textContent: "No friend by that handle."})] : []));
   }
   find.oninput = search;
+  meSearch = search;
   dragOrder(list, ".pd-eslot", {done: rows => { picked = rows.map(r => r.dataset.h); draw(); }});
   const save = el("button", {type: "button", className: "makebtn", textContent: "SAVE TO REMILIANET"});
   const cancel = el("button", {type: "button", className: "makebtn plain", textContent: "CANCEL"});
@@ -1644,8 +1677,8 @@ let meTimer = null;
 function toggleProfile(open = !$("pdrop").classList.contains("open")) {
   $("pdrop").classList.toggle("open", open); $("me").classList.toggle("open", open);
   clearInterval(meTimer);
-  if (!open) { editing = false; if (!editAsked) editNote = null; }
-  if (open) { toggleNotes(false); toggleThemes(false); meSig = ""; renderProfile(); loadMe(); meTimer = setInterval(loadMe, 20000); }  // live while it's open
+  if (!open) { editing = false; meSearch = null; if (!editAsked) editNote = null; }
+  if (open) { toggleNotes(false); toggleThemes(false); meSig = ""; renderProfile(); loadMe(true); meTimer = setInterval(loadMe, 20000); }  // live while it's open
 }
 $("me").addEventListener("click", e => { e.stopPropagation(); toggleProfile(); });
 $("pdrop").addEventListener("click", e => e.stopPropagation());  // a click inside it (even on a button it then redraws) doesn't close it

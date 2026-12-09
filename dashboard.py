@@ -72,6 +72,7 @@ SAFE_HEADERS = (
      "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
 )
 LIVE_FOR = 20  # a public profile read from RemiliaNET is reused this many seconds
+FRIENDS_LIVE_FOR = 300  # a public friend list read from RemiliaNET is reused this many seconds unless fresh=True
 COMPRESSED = ("application/json", "text/html", "image/svg+xml")
 STREAM_LOOK = 0.4  # how often the live connection looks for a change (seconds)
 NO_PICTURE_FOR = 3600  # someone whose picture couldn't be had isn't asked about again for this long
@@ -85,7 +86,7 @@ NO_ART = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x=
           b'text-anchor="middle" fill="#9aa3ad">?</text></svg>')  # for an item with no picture anywhere
 CATEGORY_ORDER = {1: 0, 2: 1, 5: 2, 6: 3, 4: 4, 7: 5, 8: 6, 9: 7, 3: 8, 10: 9}
 SWITCHES = {**{action: "beetleboy" for action in bot.BEETLE_SETTINGS}, **{action: "social" for action in bot.SOCIAL_SETTINGS},
-            "junk_cubes": "crafting", "tin_hammer": "crafting"}
+            "junk_cubes": "crafting", "tin_hammer": "crafting", "always_on": "bot"}
 POKED = re.compile(r"^~([A-Za-z0-9_]+) \(")  # "~handle (friend): poked." and friend-request lines
 # What a poke or friend-request line says about a friend request: one sent, theirs accepted, or ours declined.
 FRIEND_EVENTS = (("accepted their friend request", "accepted"), ("accepted your friend request", "accepted_yours"),
@@ -129,8 +130,42 @@ def fetch_once(url, local):
         return None
 
 
-_live, _no_picture = {}, {}  # handle -> (when, their public profile or None); handle -> when their picture couldn't be had
-_live_lock, _picture_turns = threading.Lock(), threading.Semaphore(8)  # up to 8 pictures fetched from RemiliaNET at a time
+_live, _no_picture, _live_friends = {}, {}, {}  # handle -> (when, profile); handle -> when pic missing; handle -> (when, [friends])
+_live_lock, _live_friends_lock, _picture_turns = threading.Lock(), threading.Lock(), threading.Semaphore(8)  # up to 8 pictures fetched from RemiliaNET at a time
+
+
+def live_friends(handle, fresh=False):
+    """Someone's friend handles, read live from RemiliaNET's public friend list (reused for FRIENDS_LIVE_FOR
+    seconds unless fresh=True). None if it couldn't be read."""
+    if not handle:
+        return None
+    if not fresh:
+        with _live_friends_lock:
+            hit = _live_friends.get(handle)
+        if hit and time.time() - hit[0] < FRIENDS_LIVE_FOR:
+            return hit[1]
+    handles = []
+    for page in range(1, 41):
+        query = urllib.parse.urlencode({"username": handle, "page": page, "limit": 50})
+        try:
+            request = urllib.request.Request(f"{bot.SITE}/api/profile/friends?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"})
+            with urllib.request.urlopen(request, timeout=4) as r:
+                body = json.load(r)
+        except (OSError, ValueError, AttributeError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        page_handles, more = social.friends_page(body)
+        handles.extend(page_handles)
+        if not more:
+            result = sorted(set(handles))
+            with _live_friends_lock:
+                _live_friends[handle] = (time.time(), result)
+            return result
+    result = sorted(set(handles))
+    with _live_friends_lock:
+        _live_friends[handle] = (time.time(), result)
+    return result
 
 
 def live_profile(handle):
@@ -179,7 +214,8 @@ def person_picture(handle):
         return local.read_bytes()
     if time.time() - _no_picture.get(handle, 0) < NO_PICTURE_FOR:
         return None
-    full = pic_source((live_profile(handle) or {}).get("pfpUrl"))
+    _, _, pic_url = bot.parse_user(live_profile(handle), handle) or (None, None, None)
+    full = pic_source(pic_url)
     data = remilia_picture(full) if full else None
     if data:
         local.parent.mkdir(parents=True, exist_ok=True)
@@ -225,16 +261,17 @@ def chat_view():
 
     def author(m):
         u = bot.as_dict(users.get(str(m.get("author_id"))))
-        handle = u.get("handle") if isinstance(u.get("handle"), str) else None
-        return {"handle": handle, "name": u.get("display_name") or handle or "SYSTEM", "color": u.get("color") if isinstance(u.get("color"), int) else None,
-                "pic": pic_link(u.get("profile_pic_url"))}
+        handle, name, pic = bot.parse_user(u) or (None, u.get("display_name") or u.get("displayName") or "SYSTEM", u.get("profile_pic_url") or u.get("pfpUrl"))
+        return {"handle": handle, "name": name, "color": u.get("color") if isinstance(u.get("color"), int) else None,
+                "pic": pic_link(pic)}
 
     def text(m):
         return m.get("body") if isinstance(m.get("body"), str) else ""
 
     def reactor(user_id):  # who reacted, for the card that shows when the reaction is pointed at (as on the site)
         u = bot.as_dict(users.get(str(user_id)))
-        return {"name": u.get("display_name") or u.get("handle") or "Unknown", "pic": pic_link(u.get("profile_pic_url")), "mine": user_id == my_id}
+        _, name, pic = bot.parse_user(u, "Unknown") or (None, "Unknown", None)
+        return {"name": name, "pic": pic_link(pic), "mine": user_id == my_id}
 
     shown = []
     for message_id in listed(chat.get("message_ids"))[-50:]:
@@ -313,14 +350,9 @@ def mention_search(typed):
         return []
     people = []
     for u in listed(found):
-        if not isinstance(u, dict):
-            continue
-        h = u.get("handle") or u.get("userHandle") or u.get("username")
-        if isinstance(h, str) and h.strip():
-            h = h.strip().lstrip("~")
-            name = u.get("display_name") or u.get("displayName") or h
-            pic = pic_link(u.get("profile_pic_url") or u.get("pfpUrl") or u.get("pfp"))
-            people.append({"handle": h, "name": name, "pic": pic})
+        if info := bot.parse_user(u):
+            h, name, pic = info
+            people.append({"handle": h, "name": name, "pic": pic_link(pic)})
             if len(people) >= 6:
                 break
     if len(_mentions) > 300:
@@ -349,15 +381,9 @@ def remilia_activity():
     shown = []
     for e in listed(bot.read_json(bot.REMILIA_FEED_FILE).get("events")):
         e = bot.as_dict(e)
-        raw_people = [bot.as_dict(e.get("from")), bot.as_dict(e.get("to")), *map(bot.as_dict, listed(e.get("users"))), bot.as_dict(e.get("user"))]
-        people = []
-        for p in raw_people:
-            h = p.get("handle") or p.get("userHandle") or p.get("username")
-            if isinstance(h, str) and h.strip():
-                h = h.strip().lstrip("~")
-                name = p.get("display_name") or p.get("displayName") or h
-                pic = pic_link(p.get("profile_pic_url") or p.get("pfpUrl") or p.get("pfp"))
-                people.append({"handle": h, "name": name, "pic": pic})
+        raw_people = [e.get("from"), e.get("to"), *listed(e.get("users")), e.get("user")]
+        people = [{"handle": h, "name": name, "pic": pic_link(pic)}
+                  for p in raw_people if (info := bot.parse_user(p)) for h, name, pic in (info,)]
         if people and isinstance(e.get("type"), str):
             at = e.get("seen_at")
             if not isinstance(at, (int, float)):
@@ -398,7 +424,7 @@ def trophy_case(fresh=False):
                        "img": f"/trophy/{i}" if str(owned[i].get("icon")).startswith(TROPHY_PATH) else None} if i in owned else None)
     texture = texture_name(case)
     offset = lambda v: round(v * 60, 2) if isinstance(v, (int, float)) else 0  # noqa: E731  (the site's own scaling, in percent)
-    return {"owner": user.get("displayName") or handle, "total": len(owned), "shelves": [[view(i) for i in places[n * 5:n * 5 + 5]] for n in range(3)], "owned": [view(i) for i in owned],
+    return {"owner": (bot.parse_user(user, handle) or (handle, handle, None))[1], "total": len(owned), "shelves": [[view(i) for i in places[n * 5:n * 5 + 5]] for n in range(3)], "owned": [view(i) for i in owned],
             "case": {"name": case.get("displayName") or "Trophy", "category": re.sub(r"[^a-z]", "", str(case.get("category") or "")), "texture": texture,
                      "x": offset(case.get("offsetX")), "y": offset(case.get("offsetY")), "image": f"/trophy-shelf/{texture}" if texture else None}}
 
@@ -439,20 +465,22 @@ def me_live(fresh=False):
     friends = sorted(bot.read_json(bot.STATE_FILE).get("friends") or [])
     handle, user = my_profile(fresh)
     if user:
+        if fresh or (not friends and (user.get("friendCount") or 0) > 0):
+            fetched = live_friends(handle, fresh=fresh)
+        else:
+            with _live_friends_lock:
+                hit = _live_friends.get(handle)
+            fetched = hit[1] if hit and time.time() - hit[0] < FRIENDS_LIVE_FOR else None
+        if fetched is not None:
+            friends = fetched
         top = []
         for f in user.get("friendsDisplayed") or []:
-            if not isinstance(f, dict):
-                continue
-            h = f.get("handle") or f.get("userHandle") or f.get("username")
-            if isinstance(h, str) and h.strip():
-                h = h.strip().lstrip("~")
-                name = f.get("display_name") or f.get("displayName") or h
-                pic_url = f.get("profile_pic_url") or f.get("pfpUrl") or f.get("pfp")
-                pfp = pic_link(pic_url) or f"/viewer/{h}"
-                top.append({"handle": h, "name": name, "pfp": pfp})
+            if info := bot.parse_user(f):
+                h, name, pic_url = info
+                top.append({"handle": h, "name": name, "pfp": pic_link(pic_url) or f"/viewer/{h}"})
         top = top[:5]
-        name = user.get("display_name") or user.get("displayName") or handle
-        pfp = pic_link(user.get("profile_pic_url") or user.get("pfpUrl") or user.get("pfp")) or "/pfp"
+        _, name, pic_url = bot.parse_user(user, handle)
+        pfp = pic_link(pic_url) or "/pfp"
         return {"live": True, "handle": handle, "name": name, "bio": user.get("bio") or "", "pfp": pfp, "friends": friends,
                 "top": top}
     saved = bot.read_json(bot.MY_PROFILE_FILE)
@@ -468,7 +496,18 @@ def profile_request(request):
     """A profile change from the page, checked against RemiliaNET's limits: any of display name, bio, top 5 friends
     (among your friends), achievements shown (among yours, up to 7, in order) and the trophy shelf (15 places, with
     trophies of yours). Returns what to save for the bot to make on RemiliaNET, or None."""
-    friends = set(bot.read_json(bot.STATE_FILE).get("friends") or [])
+    state = bot.read_json(bot.STATE_FILE)
+    friends = set(state.get("friends") or [])
+    handle = state.get("handle")
+    if handle:
+        with _live_friends_lock:
+            hit = _live_friends.get(handle)
+        if hit and time.time() - hit[0] < FRIENDS_LIVE_FOR:
+            friends |= set(hit[1])
+    wanted_friends = request.get("friendsDisplayed")
+    if handle and isinstance(wanted_friends, list) and any(h not in friends for h in wanted_friends if isinstance(h, str)):
+        if fetched := live_friends(handle, fresh=True):
+            friends |= set(fetched)
     mine = {a.get("id") for a in bot.read_json(bot.MY_ACHIEVEMENTS_FILE).get("all") or [] if isinstance(a, dict)}
     own_trophies = lambda: {t.get("id") for t in (my_profile()[1] or {}).get("allTrophies") or [] if isinstance(t, dict)}  # noqa: E731
     checks = {"displayName": lambda v: isinstance(v, str) and 0 < len(v.strip()) <= PROFILE_LIMITS["displayName"],
@@ -940,9 +979,51 @@ def remilia_achievements():
 
 def settings_view(settings):
     """The settings the page shows and changes."""
-    return {"beetleboy": settings["beetleboy"], **{k: settings[k] for k in ("pokes", "friend_requests", "view_profiles", "junk_cubes", "tin_hammer")},
+    return {"beetleboy": settings["beetleboy"], **{k: settings[k] for k in ("pokes", "friend_requests", "view_profiles", "junk_cubes", "tin_hammer", "always_on")},
             "hammer_timing": settings["hammer_timing"], "locked": settings["locked"], "sacrifice": settings["sacrifice"],
             "steps": {k: v for k, v in step_picks_now(settings).items() if k != "task"}}
+
+
+def export_backup():
+    """Exports portable RemiDex settings, state, quests, and daily stats as JSON (no credentials)."""
+    state = bot.read_json(bot.STATE_FILE)
+    snap = store.export_snapshot()
+    return {
+        "version": 1,
+        "handle": state.get("handle") or Path(bot.APP_DIR).name,
+        "exported_at": time.time(),
+        "overrides": bot.read_json(bot.OVERRIDES_FILE),
+        "state": {k: v for k, v in state.items() if k not in ("needs_login",)},
+        "quests": bot.read_json(bot.DASH_DIR / "quests.json"),
+        "daily": snap.get("daily") or [],
+        "streak": snap.get("streak"),
+    }
+
+
+def restore_backup(payload):
+    """Restores RemiDex settings, state, quests, and daily stats from a backup dict. Returns error or None."""
+    if not isinstance(payload, dict) or not any(k in payload for k in ("overrides", "state", "quests", "daily", "streak")):
+        return "Invalid backup file"
+    if isinstance(payload.get("overrides"), dict):
+        with bot.editing(bot.OVERRIDES_FILE):
+            bot.write_json(bot.OVERRIDES_FILE, payload["overrides"])
+    if isinstance(payload.get("state"), dict):
+        with bot.editing(bot.STATE_FILE):
+            curr = bot.read_json(bot.STATE_FILE)
+            restored_state = {**payload["state"]}
+            if curr.get("handle"):
+                restored_state["handle"] = curr["handle"]
+            restored_state.pop("needs_login", None)
+            bot.write_json(bot.STATE_FILE, restored_state)
+    if isinstance(payload.get("quests"), dict):
+        done = payload["quests"].get("done")
+        if isinstance(done, dict):
+            bot.write_json(bot.DASH_DIR / "quests.json", {"done": {k: v for k, v in done.items() if isinstance(k, str) and isinstance(v, (int, float))}})
+    if "daily" in payload or "streak" in payload:
+        store.import_snapshot(payload)
+    _next["for"] = None
+    _status_cache["at"] = 0
+    return None
 
 
 def step_picks_now(settings):
@@ -1080,14 +1161,14 @@ def with_live_pokes(social, pics):
             have[n["handle"]] = max(have.get(n["handle"], 0), n["at"] or 0)
     extra = []
     for e in bot.read_json(bot.FEED_US_FILE).get("events") or []:
-        who, at = e.get("from") or {}, e.get("seen_at") or 0
-        handle = who.get("handle") or who.get("userHandle") or who.get("username")
-        if isinstance(handle, str):
-            handle = handle.strip().lstrip("~")
-        if e.get("type") != "poke" or not handle or now - at > 1800 or have.get(handle, 0) >= at - 60:
+        at = e.get("seen_at") or 0
+        info = bot.parse_user(e.get("from"))
+        if e.get("type") != "poke" or not info:
+            continue
+        handle, name, _ = info
+        if now - at > 1800 or have.get(handle, 0) >= at - 60:
             continue
         have[handle] = at
-        name = who.get("display_name") or who.get("displayName") or handle
         extra.append({"id": f"feed-{e.get('id')}", "type": "poke", "handle": handle, "name": name, "count": 1, "at": at, "state": "unread",
                       "mutual": None, "pic": handle in pics})
     return social + extra
@@ -1126,7 +1207,7 @@ def status():
     result = {
         "now": now,
         "look": {"hue": look.get("color") if isinstance(look.get("color"), (int, float)) else 204,
-                 "name": look.get("displayName"), "pfp": (bot.DASH_DIR / "pfp").exists()},
+                 "name": look.get("display_name") or look.get("displayName"), "pfp": (bot.DASH_DIR / "pfp").exists()},
         "jobs": running_jobs(),
         "needs_login": bool(state.get("needs_login")) or not browser.COOKIES_FILE.exists(),
         "handle": state.get("handle"),
@@ -1435,8 +1516,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/recipes.json" and (book := bot.recipe_book()[0]):  # without the recipes the game said don't exist
             body = json.dumps({**book, "recipes": [{k: v for k, v in r.items() if k != "_label"} for r in book["recipes"]]}).encode()
             kind, cache = "application/json", "no-cache"
-        elif self.path in ("/api/me", "/api/me?fresh=1"):
+        elif self.path == "/api/me" or self.path == "/api/me?fresh=1":
             body, kind = json.dumps(me_live(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
+        elif self.path == "/api/backup":
+            body, kind = json.dumps(export_backup(), indent=2).encode(), "application/json"
         elif self.path == "/api/chat":
             body, kind = json.dumps(chat_view()).encode(), "application/json"
         elif media := MEDIA.match(self.path):
@@ -1541,19 +1624,27 @@ class Handler(BaseHTTPRequestHandler):
         origin_ok = not origin or origin.split("//", 1)[-1] in NAMES
         attaching = self.path == "/api/chat/attach"  # (the file itself, sent as its own type: see chat_attach)
         if (self.path not in ("/api/switch", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
-                              "/api/claim", "/api/chat/attach", "/api/chat/send", "/api/chat/react", "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
+                              "/api/claim", "/api/restore", "/api/chat/attach", "/api/chat/send", "/api/chat/react", "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
                 or (self.headers.get("Content-Type") not in CHAT_TYPES if attaching else self.path != "/api/leaving" and self.headers.get("Content-Type") != "application/json") or not origin_ok):
             self.send_error(403)
             return
         if attaching:
             self.chat_attach()
             return
-        try:  # (a bio can be 244 emoji, a chat message 4,000 characters)
-            request = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 60000 if self.path == "/api/chat/send" else 4000)))
+        try:  # (a bio can be 244 emoji, a chat message 4,000 characters, a backup up to 2 MB)
+            limit = 2_000_000 if self.path == "/api/restore" else 60000 if self.path == "/api/chat/send" else 4000
+            request = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), limit)))
         except ValueError:
             self.send_error(400)
             return
         request = request if isinstance(request, dict) else {}
+        if self.path == "/api/restore":
+            err = restore_backup(request)
+            if err:
+                self.send_error(400, err)
+            else:
+                self.answer_json({"ok": True, "settings": settings_view(bot.load_settings())})
+            return
         if self.path == "/api/looking":  # nothing to save in overrides: just that someone's looking right now
             bot.write_json(bot.LOOKING_FILE, {"at": time.time()})
             self.send_response(204)

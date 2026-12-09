@@ -43,7 +43,7 @@ def load_settings(path=None):
     """How the bot runs: what was picked on the dashboard (overrides.json, or path: another bot's). A switch nobody has
     flipped yet is on, except junk cubes (a first sign-in turns them all off: see browser.first_sign_in_defaults)."""
     overrides = read_json(path or OVERRIDES_FILE)
-    flipped = {**(overrides.get("beetleboy") or {}), **(overrides.get("social") or {}), **(overrides.get("crafting") or {})}
+    flipped = {**(overrides.get("beetleboy") or {}), **(overrides.get("social") or {}), **(overrides.get("crafting") or {}), **(overrides.get("bot") or {})}
 
     def switch(action, default=True):
         return flipped[action] if isinstance(flipped.get(action), bool) else default
@@ -52,9 +52,11 @@ def load_settings(path=None):
     order = [h for h in picked.get("order") or [] if h in HAMMERS]
     limits = picked.get("limits") if isinstance(picked.get("limits"), dict) else {}
     layer3 = overrides.get("layer3", LAYER_3)
+    always_on_top = overrides.get("always_on") if isinstance(overrides.get("always_on"), bool) else False
     return {
         "friends_first": False,  # everyone due, in random order, rather than friends first
         "layer3": layer3,
+        "always_on": switch("always_on", always_on_top),
         "gap": POKE_GAP,
         "batch": POKES_PER_SESSION if layer3 else 0,
         "rest": SESSION_REST if layer3 else (30, 60),

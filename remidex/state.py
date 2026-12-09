@@ -16,6 +16,7 @@ from remidex.core import (
     VIEWS_KEPT,
     as_dict,
     log,
+    parse_user,
     read_json,
     write_json,
 )
@@ -89,8 +90,9 @@ def cache_for_dashboard(site):
         return
     DASH_DIR.mkdir(parents=True, exist_ok=True)
     saved = read_json(DASH_DIR / "look.json")
-    if look.get("pfpUrl") and (look["pfpUrl"] != saved.get("pfpUrl") or not (DASH_DIR / "pfp").exists()):
-        picture = site.download(look["pfpUrl"])
+    pfp_url = look.get("profile_pic_url") or look.get("pfpUrl")
+    if pfp_url and (pfp_url != (saved.get("profile_pic_url") or saved.get("pfpUrl")) or not (DASH_DIR / "pfp").exists()):
+        picture = site.download(pfp_url)
         if picture:
             (DASH_DIR / "pfp").write_bytes(picture)
     if look != saved:
@@ -159,9 +161,10 @@ def read_notes(site, kind, saved):
                 continue
             content = as_dict(note.get("content"))
             person, note_id = as_dict(content.get("from")), note.get("_id")
-            handle = person.get("userHandle")
-            if not isinstance(handle, str) or not handle or not note_id:
+            info = parse_user(person)
+            if not info or not note_id:
                 continue
+            handle, name, pfp = info
             count = content.get("count") or 1
             started, touched = (note.get("createdAt") or 0) / 1000, min((note.get("updatedAt") or 0) / 1000, time.time())
             old = saved.get(note_id)
@@ -171,9 +174,9 @@ def read_notes(site, kind, saved):
                 at = max(touched, started)  # something new: the last of it is when the notification last changed
             else:
                 at = started  # first seen, already read: when it started (reading it changed the last-touched time)
-            saved[note_id] = {"id": note_id, "type": kind, "handle": handle, "name": person.get("displayName") or handle,
+            saved[note_id] = {"id": note_id, "type": kind, "handle": handle, "name": name,
                               "count": count, "at": at, "state": note.get("state"), "mutual": content.get("mutualFriends"),
-                              "pfpUrl": person.get("pfpUrl")}
+                              "pfpUrl": pfp}
         if not as_dict(body.get("pagination")).get("hasMore"):
             break
     return True

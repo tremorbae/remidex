@@ -28,8 +28,10 @@ from remidex.core import (
     homes,
     http_error,
     log,
+    parse_user,
     read_json,
     today,
+    user_handle,
     write_json,
 )
 from remidex.state import read_notes, save_picture
@@ -106,13 +108,8 @@ def cache_profile_views(site, state):
                                           "friends": user.get("friendCount"), "fetched_at": time.time()})
         top = []
         for f in user.get("friendsDisplayed") or []:
-            if not isinstance(f, dict):
-                continue
-            h = f.get("handle") or f.get("userHandle") or f.get("username")
-            if isinstance(h, str) and h.strip():
-                h = h.strip().lstrip("~")
-                name = f.get("display_name") or f.get("displayName") or h
-                pfp = f.get("profile_pic_url") or f.get("pfpUrl") or f.get("pfp")
+            if info := parse_user(f):
+                h, name, pfp = info
                 top.append({"handle": h, "name": name, "pfpUrl": pfp})
         top = top[:5]
         write_json(MY_PROFILE_FILE, {"bio": user.get("bio") or "", "name": user.get("display_name") or user.get("displayName"), "fetched_at": time.time(),
@@ -131,13 +128,10 @@ def friends_page(body):
     for f in body.get("friends") or []:
         if not isinstance(f, dict):
             continue
-        u = as_dict(f.get("user"))
-        if not u and global_users:
-            u = as_dict(global_users.get(str(f.get("userId"))))
-        h = u.get("handle") or u.get("userHandle") or u.get("username")
-        if isinstance(h, str) and h.strip():
-            handles.append(h.strip().lstrip("~"))
-    return [h for h in handles if isinstance(h, str) and h], bool(as_dict(body.get("pagination")).get("hasMore"))
+        u = as_dict(f.get("user")) or as_dict(global_users.get(str(f.get("userId"))))
+        if h := user_handle(u):
+            handles.append(h)
+    return handles, bool(as_dict(body.get("pagination")).get("hasMore"))
 
 
 def fetch_friends(site, handle):
@@ -237,13 +231,9 @@ def apply_profile_edit(site, state):
         if isinstance(user, dict):
             existing_friends = []
             for f in user.get("friendsDisplayed") or []:
-                if isinstance(f, dict):
-                    fh = f.get("userHandle") or f.get("handle") or f.get("username")
-                    if fh:
-                        existing_friends.append(fh)
-                elif isinstance(f, str) and f:
-                    existing_friends.append(f)
-            payload = {"pfp": user.get("pfp"), "bio": user.get("bio"), "displayName": user.get("displayName") or user.get("display_name"), "userHandle": user.get("username") or user.get("userHandle") or user.get("handle"),
+                if fh := (f if isinstance(f, str) else user_handle(f)):
+                    existing_friends.append(fh)
+            payload = {"pfp": user.get("pfp"), "bio": user.get("bio"), "displayName": user.get("displayName") or user.get("display_name"), "userHandle": user.get("username") or user_handle(user),
                        "achievementsDisplayed": [as_dict(a).get("id") for a in user.get("achievementsDisplayed") or []],
                        "friendsDisplayed": existing_friends, "location": user.get("location")}
             payload.update({k: edit[k] for k in ("displayName", "bio", "friendsDisplayed", "achievementsDisplayed") if k in edit})
@@ -271,8 +261,17 @@ def remember_picture(site, handle, looked=None):
         return
     status, profile = looked or look_up(site, handle)
     if status == 200 and isinstance(profile, dict):
-        user = profile.get("user")
-        save_picture(site, handle, user.get("pfpUrl") if isinstance(user, dict) else None)
+        if info := parse_user(profile.get("user"), handle):
+            save_picture(site, handle, info[2])
+
+
+def _record_friend(state, handle):
+    """Keep state['friends'] up to date immediately when a friend is accepted or confirmed."""
+    if not handle:
+        return
+    friends = state.setdefault("friends", [])
+    if handle not in friends:
+        friends.append(handle)
 
 
 def accept_requests(site, state):
@@ -284,16 +283,21 @@ def accept_requests(site, state):
     status, body = site.api("GET", "/api/profile/friends/incoming?page=1&limit=50")
     if status != 200 or not isinstance(body, dict):
         return
+    global_users = as_dict(as_dict(body.get("global")).get("users"))
     for entry in (body.get("friends") or [])[:ACCEPT_PER_RUN]:
-        person = entry.get("user") if isinstance(entry, dict) else None
-        handle = person.get("userHandle") if isinstance(person, dict) else None
-        if not isinstance(handle, str) or not handle:
+        if not isinstance(entry, dict):
             continue
+        person = as_dict(entry.get("user")) or as_dict(global_users.get(str(entry.get("userId")))) or entry
+        info = parse_user(person)
+        if not info:
+            continue
+        handle, _, pfp = info
         status, answer = site.api("POST", "/api/friendship/accept", {"username": handle})
         if 200 <= status < 300:
             state.setdefault("friend_requested", {}).pop(handle, None)
+            _record_friend(state, handle)
             log(f"~{handle} (friend): accepted their friend request.")
-            save_picture(site, handle, person.get("pfpUrl"))
+            save_picture(site, handle, pfp)
         else:
             log(f"~{handle} (other): couldn't accept their friend request ({http_error(status, answer)}).")
         site.wait(DELAY)
@@ -316,12 +320,14 @@ def befriend(site, handle, state, looked=None):
         return f"couldn't check friendship (HTTP {status})"
     if viewer.get("areFriends"):
         requested.pop(handle, None)
+        _record_friend(state, handle)
         return "already friends"
     if viewer.get("pendingRequestTo"):
         return "friend request still pending"
     if viewer.get("pendingRequestFrom"):
         status, body = site.api("POST", "/api/friendship/accept", {"username": handle})
         if 200 <= status < 300:
+            _record_friend(state, handle)
             return "accepted their friend request"
         return f"couldn't accept their friend request ({http_error(status, body)})"
     if handle in requested:
@@ -427,10 +433,8 @@ def ask_next(site, state, others_due, counts):
 def feed_handles(event):
     """Everyone an activity-feed event mentions (from/to on pokes, users on friendships, user on joins, ...)."""
     if isinstance(event, dict):
-        for key in ("userHandle", "handle", "username"):
-            val = event.get(key)
-            if isinstance(val, str) and val.strip():
-                yield val.strip().lstrip("~").lower()
+        if h := user_handle(event):
+            yield h.lower()
         for value in event.values():
             yield from feed_handles(value)
     elif isinstance(event, list):
@@ -495,8 +499,7 @@ def share_feed(events, now, recent):
                 continue
             if handle not in set(feed_handles(e)):
                 continue
-            sender = as_dict(e.get("from"))
-            sender_h = str(sender.get("userHandle") or sender.get("handle") or sender.get("username") or "").strip().lstrip("~").lower()
+            sender_h = (user_handle(e.get("from")) or "").lower()
             if sender_h != handle:
                 theirs.append(e)
         if theirs:

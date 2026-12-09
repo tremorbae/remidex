@@ -218,7 +218,7 @@ def chrome_session(state, settings):
             edited = changed(OVERRIDES_FILE)  # something picked on the dashboard
             wanted = edited or someone_looking() or profile_edit_waiting() or chat_waiting() or claims_waiting()
             viewing = settings["view_profiles"] and state.get("handle") and not viewed
-            if LOOKING_FILE.exists() and not someone_looking():
+            if not settings.get("always_on") and LOOKING_FILE.exists() and not someone_looking():
                 log("App closed in browser; stopping bot round.")
                 break
             if not wanted and (now - opened >= SESSION_MAX or (min(tasks.values()) - now > CLOSE_WITHIN and not viewing)):
@@ -279,13 +279,13 @@ def round_wanted(home):
     state = peek_state(where(STATE_FILE))
     if state.get("needs_login") or not where(COOKIES_FILE).exists():
         return False
-    if where(LOOKING_FILE).exists() and not someone_looking(where(LOOKING_FILE)):
+    settings = load_settings(where(OVERRIDES_FILE))
+    if not settings.get("always_on") and where(LOOKING_FILE).exists() and not someone_looking(where(LOOKING_FILE)):
         return False  # app closed completely in browser: no rounds
     if changed(where(FEED_US_FILE)):  # something happened to you on RemiliaNET: look at it in the next round
         state = read_json(where(STATE_FILE))
         news_about_you(state)
         write_json(where(STATE_FILE), state)
-    settings = load_settings(where(OVERRIDES_FILE))
     woken = [profile_edit_waiting(where(PROFILE_EDIT_FILE)), chat_waiting(where(CHAT_OUT_FILE)), someone_looking(where(LOOKING_FILE)),
              changed(where(OVERRIDES_FILE)), claims_waiting(where(CLAIM_FILE))]  # (all asked, so none is missed)
     return chrome_due_in(peek_state(where(STATE_FILE)), settings) <= 0 or any(woken)
@@ -312,8 +312,8 @@ def run_round():
             traceback.print_exc()  # (the details, for working out what happened)
     if state.get("rounds_failed") == 1:
         rest = ERROR_RETRY
-    elif someone_looking():
-        rest = random.uniform(20, 45)  # app is open in browser: next round starts in 20-45s
+    elif someone_looking() or current_settings().get("always_on"):
+        rest = random.uniform(20, 45)  # app is open in browser or 24/7 mode: next round starts in 20-45s
     else:
         rest = random.uniform(*current_settings()["rest"])
     state["rest_until"] = time.time() + rest

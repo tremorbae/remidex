@@ -29,6 +29,7 @@ from remidex.core import (
     as_dict,
     log,
     note_health,
+    parse_user,
     read_json,
     write_json,
 )
@@ -101,7 +102,6 @@ class Site:
         self.cookies_file = cookies_file or COOKIES_FILE
         self.cookies = {}
         self.look = None
-        self.page = None  # Mock page support for unit tests
         self._step = None
         self._otp_context = None
         self._sent_codes = []
@@ -139,20 +139,6 @@ class Site:
     def api(self, method, path, body=None):
         """Sends an HTTP request with saved sign-in cookies.
         Status 0 means it couldn't be sent or connection failed."""
-        if hasattr(self, "page") and self.page is not None:
-            for _ in range(5):
-                try:
-                    result = self.page.evaluate(None, [method, path, body])
-                    note_health(result["status"])
-                    return result["status"], result["body"]
-                except Exception:
-                    if hasattr(self.page, "wait_for_load_state"):
-                        self.page.wait_for_load_state("load")
-                    if method not in ("GET", "HEAD"):
-                        return 0, None
-                    time.sleep(1)
-            return 0, None
-
         url = SITE + path if path.startswith("/") else path
         headers = {
             "User-Agent": USER_AGENT,
@@ -214,9 +200,11 @@ class Site:
         deadline = time.time() + wait
         while True:
             status, body = self.api("GET", "/api/profile/whoami")
-            handle = as_dict(body).get("userHandle")
-            if status == 200 and isinstance(handle, str) and handle:
-                self.look = {k: body.get(k) for k in ("userHandle", "userId", "displayName", "theme", "color", "pfpUrl")}
+            info = parse_user(body) if status == 200 else None
+            if info:
+                handle, name, pic = info
+                self.look = {"userHandle": handle, "userId": body.get("userId") or body.get("id"), "displayName": name,
+                             "theme": body.get("theme"), "color": body.get("color"), "pfpUrl": pic}
                 return handle, status
             if time.time() >= deadline or status == 401:
                 return None, status

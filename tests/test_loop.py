@@ -187,4 +187,13 @@ while len(rounds) < 6:
 waits = [round(b - a) for a, b in zip(rounds, rounds[1:])]
 ok(loop.ERROR_RETRY <= waits[0] <= loop.ERROR_RETRY + 30, f"after a failed round: again in about a minute ({waits[0]} s)")
 ok(all(REST[0] <= w <= REST[1] + 30 for w in waits[1:]), f"otherwise the usual rest, with the browser closed ({waits[1:]} s)")
+
+# ---- always_on: keeps rounds running when dashboard_open.json is closed/expired
+pb.write_json(paths["LOOKING_FILE"], {"at": 0})
+pb.write_json(paths["OVERRIDES_FILE"], {})
+ok(not loop.round_wanted(tmp), "tab closed and always_on off: no round wanted")
+pb.write_json(paths["OVERRIDES_FILE"], {"bot": {"always_on": True}})
+ok(loop.round_wanted(tmp) is True, "always_on enabled: round runs even when tab is closed")
+paths["LOOKING_FILE"].unlink(missing_ok=True)
+pb.write_json(paths["OVERRIDES_FILE"], {})
 ok.done()

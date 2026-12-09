@@ -322,3 +322,50 @@ def feed_recent():
         return dict(db.execute("SELECT handle, at FROM feed_seen WHERE at > ? ORDER BY at DESC", (time.time() - FEED_KEEP,)).fetchall())
     finally:
         db.close()
+
+
+DAY_KEY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def export_snapshot(path=None):
+    """Exports daily counters and cheese streak for lossless backup."""
+    db = connect(path)
+    try:
+        rows = db.execute(f"SELECT day, {', '.join(COUNTERS)} FROM daily ORDER BY day").fetchall()
+        daily = [{"day": r[0], **dict(zip(COUNTERS, r[1:]))} for r in rows]
+        streak_val = get_meta(db, "streak")
+        return {"daily": daily, "streak": int(streak_val) if streak_val and str(streak_val).isdigit() else None}
+    finally:
+        db.close()
+
+
+def import_snapshot(data, path=None):
+    """Restores daily counters (keeping max of existing vs imported) and cheese streak."""
+    if not isinstance(data, dict):
+        return
+    daily = data.get("daily")
+    streak_val = data.get("streak")
+    db = connect(path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if isinstance(daily, list):
+            for entry in daily:
+                if not isinstance(entry, dict) or not isinstance(entry.get("day"), str) or not DAY_KEY.match(entry["day"]):
+                    continue
+                day = entry["day"]
+                db.execute("INSERT OR IGNORE INTO daily(day) VALUES (?)", (day,))
+                for name in COUNTERS:
+                    val = entry.get(name)
+                    if type(val) is int and val > 0:
+                        db.execute(f"UPDATE daily SET {name} = MAX({name}, ?) WHERE day = ?", (val, day))
+        if type(streak_val) is int and streak_val >= 0:
+            curr = get_meta(db, "streak")
+            curr_i = int(curr) if curr and str(curr).isdigit() else 0
+            if streak_val > curr_i:
+                set_meta(db, "streak", streak_val)
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        raise
+    finally:
+        db.close()

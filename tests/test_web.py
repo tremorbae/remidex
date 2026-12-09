@@ -301,6 +301,161 @@ ok(said.get("signed_in") is True and "friend_actual" in web.INVITES and web.INVI
 web.remove_invite("friend")
 web.remove_invite("friend_actual")
 
+# ---- normalized user schema parsing (snake_case & camelCase) across social, state, and dashboard
+from remidex import browser, state as state_mod  # noqa: E402
+
+ok(pb.parse_user({"handle": "~Alice", "display_name": "Alice A", "profile_pic_url": "/imgproxy/a"}) == ("Alice", "Alice A", "/imgproxy/a")
+   and pb.parse_user({"userHandle": "bob", "displayName": "Bob", "pfpUrl": "https://pfp.remilia.net/b"}) == ("bob", "Bob", "https://pfp.remilia.net/b"),
+   "parse_user normalizes both snake_case and camelCase user objects")
+
+
+class MockSchemaSite:
+    def __init__(self):
+        self.accepted = []
+        self.downloaded = []
+
+    def api(self, method, path, body=None):
+        if path.startswith("/api/profile/friends/incoming"):
+            return 200, {
+                "global": {"users": {"99": {"id": 99, "handle": "snake_req", "display_name": "Snake", "profile_pic_url": "/imgproxy/s"}}},
+                "friends": [{"userId": 99}, {"user": {"userHandle": "camel_req", "pfpUrl": "/imgproxy/c"}}],
+            }
+        if path == "/api/friendship/accept":
+            self.accepted.append(body["username"])
+            return 200, {"ok": True}
+        if path.startswith("/api/notifications"):
+            return 200, {
+                "notifications": [
+                    {"_id": "n1", "type": "poke", "createdAt": 1000, "updatedAt": 2000, "state": "unread",
+                     "content": {"from": {"handle": "viewer_snake", "display_name": "Viewer S", "profile_pic_url": "/imgproxy/vs"}, "count": 2}},
+                    {"_id": "n2", "type": "poke", "createdAt": 1000, "updatedAt": 2000, "state": "read",
+                     "content": {"from": {"userHandle": "viewer_camel", "displayName": "Viewer C", "pfpUrl": "/imgproxy/vc"}}},
+                ],
+                "pagination": {"hasMore": False},
+            }
+        if path == "/api/profile/whoami":
+            return 200, {"id": 42, "handle": "me_snake", "display_name": "Me Snake", "profile_pic_url": "/imgproxy/ms", "color": 120}
+        return 404, {}
+
+    def download(self, url):
+        self.downloaded.append(url)
+        return b"PNGDATA"
+
+    def wait(self, s):
+        pass
+
+
+mock_site = MockSchemaSite()
+st_obj = {"accept_check_at": 0, "friend_requested": {"snake_req": 1.0}}
+social.accept_requests(mock_site, st_obj)
+ok(mock_site.accepted == ["snake_req", "camel_req"] and set(mock_site.downloaded) == {"/imgproxy/s", "/imgproxy/c"}
+   and st_obj.get("friends") == ["snake_req", "camel_req"],
+   f"accept_requests supports both global.users snake_case and nested camelCase and updates state['friends'] ({mock_site.accepted})")
+
+saved_notes = {}
+ok(state_mod.read_notes(mock_site, "poke", saved_notes) is True
+   and saved_notes["n1"]["handle"] == "viewer_snake" and saved_notes["n1"]["name"] == "Viewer S" and saved_notes["n1"]["pfpUrl"] == "/imgproxy/vs"
+   and saved_notes["n2"]["handle"] == "viewer_camel" and saved_notes["n2"]["name"] == "Viewer C" and saved_notes["n2"]["pfpUrl"] == "/imgproxy/vc",
+   "read_notes supports both snake_case and camelCase notifications")
+
+mock_site.downloaded.clear()
+social.remember_picture(mock_site, "snake_rem", looked=(200, {"user": {"handle": "snake_rem", "profile_pic_url": "/imgproxy/sr"}}))
+ok(mock_site.downloaded == ["/imgproxy/sr"] and (pb.PEOPLE_PICS / "snake_rem").read_bytes() == b"PNGDATA",
+   "remember_picture saves picture from profile_pic_url")
+
+dashboard._live["snake_live"] = (time.time(), {"handle": "snake_live", "profile_pic_url": "https://pfp.remilia.net/sl"})
+dashboard.remilia_picture = lambda full: b"LIVEDATA" if full == "https://pfp.remilia.net/sl" else None
+ok(dashboard.person_picture("snake_live") == b"LIVEDATA", "person_picture reads profile_pic_url from live profile")
+
+b_site = browser.Site.__new__(browser.Site)
+b_site.api = mock_site.api
+h_who, s_who = b_site.signed_in_handle(wait=0)
+ok(h_who == "me_snake" and s_who == 200 and b_site.look["displayName"] == "Me Snake" and b_site.look["pfpUrl"] == "/imgproxy/ms",
+   "signed_in_handle accepts snake_case whoami payloads")
+
+# ---- live friends refresh on open/edit when state.json['friends'] is stale or empty
+import urllib.request  # noqa: E402
+
+
+class LiveResponse:
+    def __init__(self, payload):
+        self._data = json.dumps(payload).encode()
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+pb.write_json(pb.STATE_FILE, {"handle": "me_live_test", "friends": []})
+dashboard._live["me_live_test"] = (time.time(), {"handle": "me_live_test", "display_name": "Me", "friendCount": 2, "friendsDisplayed": []})
+dashboard._live_friends.clear()
+orig_urlopen = urllib.request.urlopen
+try:
+    def fake_live_open(req, timeout=None):
+        if "/api/profile/friends" in req.full_url:
+            return LiveResponse({
+                "global": {"users": {"1": {"id": 1, "handle": "fresh_a"}, "2": {"id": 2, "handle": "fresh_b"}}},
+                "friends": [{"userId": 1}, {"userId": 2}],
+                "pagination": {"hasMore": False},
+            })
+        return LiveResponse({"user": {"handle": "me_live_test", "display_name": "Me", "friendCount": 2, "friendsDisplayed": []}})
+
+    urllib.request.urlopen = fake_live_open
+    view = dashboard.me_live(fresh=True)
+    ok(view["friends"] == ["fresh_a", "fresh_b"], f"me_live(fresh=True) refreshes friends live ({view['friends']})")
+    edit_req = dashboard.profile_request({"friendsDisplayed": ["fresh_b"]})
+    ok(edit_req and edit_req["friendsDisplayed"] == ["fresh_b"], "profile_request accepts newly refreshed live friends")
+    ok(dashboard.profile_request({"friendsDisplayed": ["stranger"]}) is None, "profile_request still rejects non-friends")
+finally:
+    urllib.request.urlopen = orig_urlopen
+    dashboard._live_friends.clear()
+
+# ---- always_on toggle, dashboard JSON backup/restore, and ephemeral folder snapshot roundtrip
+me_again = sign_in("Tester")
+st, _, sw_body = ask("/api/switch", {"action": "always_on", "auto": True}, cookie=me_again)
+ok(st == 200 and json.loads(sw_body)["settings"]["always_on"] is True
+   and pb.read_json(home / "overrides.json")["bot"]["always_on"] is True, "always_on toggle persists via /api/switch")
+
+pb.write_json(home / "dashboard_open.json", {"at": 0})
+pb.write_json(home / "state.json", {"handle": "tester", "next_slot_at": 0, "friends": ["a"]})
+web.scheduler.look()
+ok(web.scheduler.running(home), "scheduler runs user round with always_on even when dashboard_open.json expired")
+web.scheduler.stop_all()
+
+pb.write_json(home / "overrides.json", {**pb.read_json(home / "overrides.json"), "bot": {"always_on": False}})
+web.scheduler.look()
+ok(not web.scheduler.running(home), "scheduler stops starting rounds once always_on is off and dashboard closed")
+web.scheduler.stop_all()
+(home / "dashboard_open.json").unlink(missing_ok=True)
+
+st, _, bkp_raw = ask("/api/backup", cookie=me_again)
+bkp = json.loads(bkp_raw)
+ok(st == 200 and bkp.get("handle") == "tester" and "cookies" not in bkp and "overrides" in bkp and "state" in bkp,
+   "GET /api/backup exports portable JSON without leaking raw cookies")
+
+bkp["overrides"]["bot"] = {"always_on": True}
+bkp["daily"] = [{"day": "2026-10-15", "pokes": 12, "hunts": 3}]
+bkp["streak"] = 9
+bkp["quests"] = {"done": {"first_hunt": 12345.0}}
+st, _, res_raw = ask("/api/restore", bkp, cookie=me_again)
+ok(st == 200 and json.loads(res_raw).get("ok") is True and json.loads(res_raw)["settings"]["always_on"] is True
+   and pb.read_json(home / "dashboard" / "quests.json")["done"]["first_hunt"] == 12345.0,
+   "POST /api/restore restores settings, quests, and daily stats")
+
+snap = web.collect_user_snapshot(home)
+ephemeral = web.USERS_DIR / "ephemeral_user"
+ok(web.apply_user_snapshot(ephemeral, snap) is True
+   and (ephemeral / "cookies.json").exists()
+   and pb.read_json(ephemeral / "overrides.json")["bot"]["always_on"] is True
+   and pb.read_json(ephemeral / "dashboard" / "quests.json")["done"]["first_hunt"] == 12345.0
+   and web.store.export_snapshot(ephemeral / "remidex.db")["streak"] == 9,
+   "collect_user_snapshot / apply_user_snapshot losslessly restores an ephemeral user folder")
+
 web.desks.stop_all()
 server.shutdown()
 ok.done()

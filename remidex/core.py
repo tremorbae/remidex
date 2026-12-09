@@ -8,9 +8,6 @@ import threading
 import time
 from datetime import datetime
 
-# Legacy error alias for backward compatibility
-PlaywrightError = OSError
-
 from remidex.places import APP_DIR, LOG_FILE, SHARED_DIR, homes  # noqa: F401 (other parts import these from here)
 
 
@@ -68,6 +65,29 @@ def as_dict(value):
     """value if it's a JSON object (a dict), else an empty one: for the parts of the site's answers the bot reads, so an
     answer of an unexpected shape is like an empty one, not a crash."""
     return value if isinstance(value, dict) else {}
+
+
+def user_handle(user):
+    """Normalized handle (without leading ~) from a RemiliaNET user object, or None."""
+    if not isinstance(user, dict):
+        return None
+    for key in ("handle", "userHandle", "username"):
+        val = user.get(key)
+        if isinstance(val, str) and (clean := val.strip().lstrip("~")):
+            return clean
+    return None
+
+
+def parse_user(user, default_handle=None):
+    """Normalized (handle, display_name, pic_url) from a RemiliaNET user object, or None if no handle."""
+    if not isinstance(user, dict):
+        return None
+    handle = user_handle(user) or default_handle
+    if not handle:
+        return None
+    name = user.get("display_name") or user.get("displayName") or handle
+    pic = user.get("profile_pic_url") or user.get("pfpUrl") or user.get("pfp")
+    return handle, name, pic
 
 
 def read_json(path):

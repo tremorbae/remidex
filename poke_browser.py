@@ -35,9 +35,11 @@ from remidex.core import (  # noqa: F401
     as_dict,
     changed,
     editing,
+    parse_user,
     read_json,
     someone_looking,
     stamp,
+    user_handle,
     write_json,
 )
 from remidex.settings import (  # noqa: F401
