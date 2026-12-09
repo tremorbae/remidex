@@ -1231,6 +1231,7 @@ def status():
         "bot": bot.read_json(bot.STATUS_FILE) or None,  # what the bot says it's doing and what's next (see report in remidex/loop.py)
         "crafting": bot.read_json(bot.CRAFT_NOW_FILE) or None,  # what crafting is doing this moment (see crafting_now in remidex/craft.py)
         "craft_check_at": state.get("craft_check_at"),  # when the bot next looks at crafting
+        "craft_error": state.get("craft_error"),  # last craft failure details, if any
     }
 
     saved = bot.read_json(bot.GAME_FILE)
@@ -1784,8 +1785,13 @@ class Handler(BaseHTTPRequestHandler):
         if craft_switch or self.path in ("/api/hammers", "/api/pause", "/api/lock", "/api/sacrifice", "/api/step", "/api/queue", "/api/make", "/api/goal"):
             with bot.editing(bot.STATE_FILE):
                 st = bot.read_json(bot.STATE_FILE)
+                changed_state = False
                 if st.get("craft_check_at", 0) > time.time():
                     st["craft_check_at"] = 0
+                    changed_state = True
+                if st.pop("craft_error", None) is not None or st.pop("craft_failures", None) is not None:
+                    changed_state = True
+                if changed_state:
                     bot.write_json(bot.STATE_FILE, st)
         self.answer_settings()
 

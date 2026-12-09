@@ -272,4 +272,38 @@ wake_state["craft_check_at"] = time.time() + 900
 unlock_site = CraftSite("SUCCESS")
 pb.beetlecraft(unlock_site, wake_state, {**settings, "locked": []})
 ok(unlock_site.crafts >= 1, f"unlocking an item wakes crafting immediately ({unlock_site.crafts} crafts)")
+
+# ---- HTTP 400 / unknown errors back off progressively instead of 15 minutes immediately, and record craft_error
+class BadRequestCraftSite(CraftSite):
+    def __init__(self, error="Craft cooldown active"):
+        super().__init__("SUCCESS")
+        self.error = error
+
+    def signed_api(self, method, path, body=None):
+        self.crafts += 1
+        return 400, {"error": self.error}
+
+
+pb.write_json(pb.GAME_FILE, {}); pb.write_json(pb.OVERRIDES_FILE, {}); pb.write_json(pb.STATE_FILE, {})
+bad_state = {"handle": "me"}
+t0 = time.time()
+pb.beetlecraft(BadRequestCraftSite("Wait before crafting"), bad_state, settings)
+ok(t0 < bad_state["craft_check_at"] <= t0 + pb.CRAFT_RETRY + 5
+   and bad_state.get("craft_error", {}).get("why") == "Wait before crafting",
+   f"first 400 error retries in ~{pb.CRAFT_RETRY}s and records craft_error ({bad_state.get('craft_error')})")
+
+pb.write_json(pb.GAME_FILE, {}); pb.write_json(pb.OVERRIDES_FILE, {}); pb.write_json(pb.STATE_FILE, {})
+e_state = {"handle": "me"}
+delays = []
+for _ in range(4):
+    e_state["craft_check_at"] = 0
+    t1 = time.time()
+    pb.beetlecraft(BadRequestCraftSite("Bad craft payload"), e_state, settings)
+    delays.append(round(e_state["craft_check_at"] - t1))
+ok(delays[0] <= 35 and delays[1] <= 65 and delays[2] <= 185 and delays[3] >= 850,
+   f"repeated 400 errors back off progressively ({delays})")
+e_state["craft_check_at"] = 0
+pb.beetlecraft(CraftSite("SUCCESS"), e_state, settings)
+ok("craft_error" not in e_state and "craft_failures" not in e_state,
+   "a successful craft clears craft_error and craft_failures")
 ok.done()

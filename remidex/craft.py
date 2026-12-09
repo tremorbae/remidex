@@ -243,9 +243,13 @@ def beetlecraft(site, state, settings):
     saved = stamp(OVERRIDES_FILE)  # (the settings were read just before)
     picks = [settings.get("goal"), settings.get("goal_again"), settings.get("goal_set_at"), settings.get("goal_paused"), settings.get("junk_cubes"), settings.get("tin_hammer"),
              (settings.get("make") or {}).get("set_at"), (settings.get("make") or {}).get("recipe"), (settings.get("make") or {}).get("paused"),
-             settings.get("sacrifice"), settings.get("locked"), settings.get("hammer_order"), settings.get("hammer_limits"), settings.get("hammer_off"), settings.get("hammer_timing"), settings.get("steps")]
+             settings.get("sacrifice"), settings.get("locked"), settings.get("hammer_order"), settings.get("hammer_limits"), settings.get("hammer_off"), settings.get("hammer_timing"),
+             settings.get("max_break_chance"), settings.get("steps")]
     picked = state.get("craft_picks") != picks  # a quest, Auto make, pause or hammer setting was picked on the dashboard: look now
     state["craft_picks"] = picks
+    if picked:
+        state.pop("craft_error", None)
+        state.pop("craft_failures", None)
     if not picked and time.time() < state.get("craft_check_at", 0):
         return
     status, game = _get_json(site, "/api/beetle/user")
@@ -278,8 +282,11 @@ def beetlecraft(site, state, settings):
             _, after, error = beetle_action(site, "unlockCraftingSlot3")
             if error:
                 log(f"BeetleCraft: couldn't unlock slot 3 ({error}).")
+                state["craft_error"] = {"at": time.time(), "what": "Unlock crafting slot 3", "why": str(error)}
                 next_check = CRAFT_RETRY
                 break
+            state.pop("craft_error", None)
+            state.pop("craft_failures", None)
             game = after or {**game, "crafting_slot3_unlocked": True}
             log("BeetleCraft: unlocked crafting slot 3 with the BeetleBoy Key.")
             crafted += 1
@@ -319,15 +326,23 @@ def beetlecraft(site, state, settings):
             off[label] = time.time() + 86400
             log(f"BeetleCraft: {what}: you can only own one of that; skipping it for a day.")
         else:
-            log(f"BeetleCraft: {what} failed ({body.get('error') or message or f'HTTP {status}'}); trying again later.")
+            reason = str(body.get("error") or message or f"HTTP {status}")
+            log(f"BeetleCraft: {what} failed ({reason}); trying again later.")
             purple_switched = False
             if sacrifice == PURPLE and 400 <= status < 500 and status not in (401, 429):  # the game wouldn't take a Purple Beetle:
                 off[PURPLE_OFF] = time.time() + 86400  # Green ones only for a day, so crafting doesn't stall on it
                 purple_switched = True
                 log("BeetleCraft: Purple Beetles won't be sacrificed for a day; " + ("smashes wait meanwhile (Crafting Beetles is set to Purple)."
                     if settings.get("sacrifice") == PURPLE else "low-odds smashes use Green ones meanwhile."))
-            next_check = CRAFT_RETRY if (status in (0, 401, 429) or status >= 500 or purple_switched) else BEETLE_RETRY
+            failures = state.get("craft_failures", 0) + 1
+            state["craft_failures"] = failures
+            state["craft_error"] = {"at": time.time(), "what": what, "why": reason, "status": status}
+            transient = status in (0, 401, 408, 425, 429) or status >= 500 or purple_switched or any(
+                w in reason.lower() for w in ("wait", "cooldown", "fast", "limit", "again", "busy", "timeout"))
+            next_check = CRAFT_RETRY if transient else (CRAFT_RETRY, 60, 180, BEETLE_RETRY)[min(failures - 1, 3)]
             break
+        state.pop("craft_error", None)
+        state.pop("craft_failures", None)
         log_screen(bag, cards, mode, items, hammer, body, sacrifice)
         game = body["user"] if isinstance(body.get("user"), dict) else game
         save_game(game, cards)

@@ -1771,8 +1771,12 @@ function miniState(g) {  // the little screen at the top right of the craft scre
   if (g.wait === "paused") return ["wait", "❚❚ PAUSED", "PRESS ▶ PLAY TO CARRY ON"];
   if (g.wait === "idle") return ["dim", "○ NOT CRAFTING", "NOTHING PICKED: AUTO MAKE AN ITEM OR DO A QUEST"];
   if (g.next_craft) {
-    const what = g.next_craft.split("\n")[0], at = data.craft_check_at || 0;
-    return at > t + 1 ? ["ok", `▶ CRAFT STARTS IN ${span(at - t)}`, what] : ["ok", "▶ STARTING SOON", what];
+    const what = g.next_craft.split("\n")[0], at = data.craft_check_at || 0, err = data.craft_error;
+    if (at > t + 1) {
+      if (err && err.why && err.at >= at - 960) return ["bad", `✗ RETRY IN ${span(at - t)}`, `${err.why} · ${what}`];
+      return ["ok", `▶ CRAFT STARTS IN ${span(at - t)}`, what];
+    }
+    return ["ok", "▶ STARTING SOON", what];
   }
   const reset = span(resetIn());
   return {

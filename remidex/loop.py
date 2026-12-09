@@ -119,8 +119,10 @@ def sync_game(site, state):
     if any(k not in cards for k in game.get("inventory") or {}):
         cards_status, fresh = site.signed_api("GET", "/api/beetle/cards")
         cards = fresh if cards_status == 200 and isinstance(fresh, dict) else cards
-    if (game.get("inventory") or {}) != ((saved.get("game") or {}).get("inventory") or {}):
-        state["craft_check_at"] = 0  # the bag changed: see what that makes possible now
+    prev = saved.get("game") or {}
+    craft_inputs = lambda g: (g.get("inventory") or {}, g.get("hammers") or [], bool(g.get("crafting_slot3_unlocked")))  # noqa: E731
+    if craft_inputs(game) != craft_inputs(prev):
+        state["craft_check_at"] = 0  # the bag or hammers changed: see what that makes possible now
         write_json(STATE_FILE, state)
     without_timers = lambda g: {k: v for k, v in g.items() if k != "cooldowns"}  # noqa: E731  (they count down on their own)
     if without_timers(game) == without_timers(saved.get("game") or {}) and cards == saved.get("cards"):
