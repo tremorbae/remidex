@@ -254,9 +254,10 @@ def chrome_session(state, settings):
 
 def chrome_due_in(state, settings):
     """Seconds until the next round: when the first thing is due, but not before the rest after the last round is over."""
-    if not settings.get("layer3"):
-        return min(next_tasks(state, settings).values()) - time.time()
-    return max(min(next_tasks(state, settings).values()), state.get("rest_until", 0)) - time.time()
+    due = min(next_tasks(state, settings).values())
+    if settings.get("layer3") or state.get("rounds_failed", 0) > 0:
+        return max(due, state.get("rest_until", 0)) - time.time()
+    return due - time.time()
 
 
 def hiccup(e):
@@ -286,9 +287,14 @@ def round_wanted(home):
         state = read_json(where(STATE_FILE))
         news_about_you(state)
         write_json(where(STATE_FILE), state)
-    woken = [profile_edit_waiting(where(PROFILE_EDIT_FILE)), chat_waiting(where(CHAT_OUT_FILE)), someone_looking(where(LOOKING_FILE)),
+    latest = peek_state(where(STATE_FILE))
+    in_error_rest = latest.get("rounds_failed", 0) > 0 and time.time() < latest.get("rest_until", 0)
+    woken = [profile_edit_waiting(where(PROFILE_EDIT_FILE)), chat_waiting(where(CHAT_OUT_FILE)),
              changed(where(OVERRIDES_FILE)), claims_waiting(where(CLAIM_FILE))]  # (all asked, so none is missed)
-    return chrome_due_in(peek_state(where(STATE_FILE)), settings) <= 0 or any(woken)
+    if in_error_rest:
+        return any(woken)
+    woken.append(someone_looking(where(LOOKING_FILE)))
+    return chrome_due_in(latest, settings) <= 0 or any(woken)
 
 
 def run_round():
@@ -304,14 +310,26 @@ def run_round():
         return
     except Exception as e:  # anything else too: noted, and the next round tries again (not at once, over and over, at the site)
         state["rounds_failed"] = state.get("rounds_failed", 0) + 1
-        again = "trying again in a minute" if state["rounds_failed"] == 1 else "trying again after the usual rest"
+        failed = state["rounds_failed"]
+        if failed == 1:
+            again = "trying again in a minute"
+        elif not current_settings().get("layer3"):
+            mins = max(1, min(15, round((ERROR_RETRY * (2 ** min(failed - 1, 4))) / 60)))
+            again = f"trying again in {mins} minutes"
+        else:
+            again = "trying again after the usual rest"
         if isinstance(e, (RuntimeError, OSError)):
             log(hiccup(e) or f"Error: {e} ({again})")
         else:
             log(f"Error: something unexpected ({type(e).__name__}: {e}); {again}.")
             traceback.print_exc()  # (the details, for working out what happened)
-    if state.get("rounds_failed") == 1:
+    failed = state.get("rounds_failed", 0)
+    if failed == 1:
         rest = ERROR_RETRY
+    elif failed >= 2 and not current_settings().get("layer3"):
+        rest = min(900, ERROR_RETRY * (2 ** min(failed - 1, 4)))
+    elif failed >= 2:
+        rest = random.uniform(*current_settings()["rest"])
     elif someone_looking() or current_settings().get("always_on"):
         rest = random.uniform(20, 45)  # app is open in browser or 24/7 mode: next round starts in 20-45s
     else:

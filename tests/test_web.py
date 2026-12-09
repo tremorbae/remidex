@@ -414,6 +414,7 @@ try:
 finally:
     urllib.request.urlopen = orig_urlopen
     dashboard._live_friends.clear()
+    dashboard._live_friends_cooldown.clear()
 
 # ---- always_on toggle, dashboard JSON backup/restore, and ephemeral folder snapshot roundtrip
 me_again = sign_in("Tester")
@@ -455,6 +456,40 @@ ok(web.apply_user_snapshot(ephemeral, snap) is True
    and pb.read_json(ephemeral / "dashboard" / "quests.json")["done"]["first_hunt"] == 12345.0
    and web.store.export_snapshot(ephemeral / "remidex.db")["streak"] == 9,
    "collect_user_snapshot / apply_user_snapshot losslessly restores an ephemeral user folder")
+
+# ---- fetch_friends 429 retry and poke_next graceful fallback
+class RateLimitFriendsSite:
+    def __init__(self, succeed_on=2):
+        self.calls = 0
+        self.succeed_on = succeed_on
+
+    def require_sign_in(self):
+        return "rl_user"
+
+    def api(self, method, path, body=None):
+        if "/api/profile/friends" in path:
+            self.calls += 1
+            if self.calls < self.succeed_on:
+                return 429, {"error": "rate limited"}
+            return 200, {"friends": [{"user": {"handle": "pal1"}}], "pagination": {"hasMore": False}}
+        return 200, {}
+
+    def wait(self, s):
+        pass
+
+
+rl_site = RateLimitFriendsSite(succeed_on=2)
+ok(social.fetch_friends(rl_site, "rl_user") == ["pal1"] and rl_site.calls == 2,
+   "fetch_friends retries on HTTP 429 before succeeding")
+
+always_429 = RateLimitFriendsSite(succeed_on=99)
+rl_state = {"handle": "rl_user", "friends": ["cached_friend"], "friends_fetched_at": 0}
+try:
+    social.poke_next(always_429, rl_state, {"pokes": False, "friend_requests": False, "friends_first": False})
+    ok(rl_state["friends"] == ["cached_friend"] and rl_state["friends_fetched_at"] > time.time() - social.FRIENDS_REFRESH,
+       "poke_next falls back to cached friends and postpones retry on 429 instead of crashing")
+except Exception as exc:
+    ok(False, f"poke_next crashed on 429: {exc}")
 
 web.desks.stop_all()
 server.shutdown()

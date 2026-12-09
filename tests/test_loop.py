@@ -194,6 +194,19 @@ pb.write_json(paths["OVERRIDES_FILE"], {})
 ok(not loop.round_wanted(tmp), "tab closed and always_on off: no round wanted")
 pb.write_json(paths["OVERRIDES_FILE"], {"bot": {"always_on": True}})
 ok(loop.round_wanted(tmp) is True, "always_on enabled: round runs even when tab is closed")
+
+# ---- error backoff holds even when dashboard is open and layer3 is False
+settings_module.LAYER_3 = False
+pb.write_json(paths["OVERRIDES_FILE"], {})
+pb.changed(paths["OVERRIDES_FILE"])
+pb.write_json(paths["LOOKING_FILE"], {"at": clock["t"]})
+pb.write_json(paths["STATE_FILE"], {**fresh_state(), "rounds_failed": 2, "rest_until": clock["t"] + 120})
+ok(not loop.round_wanted(tmp), "during error backoff, open dashboard does not restart round every tick")
+clock["t"] += 121
+pb.write_json(paths["LOOKING_FILE"], {"at": clock["t"]})
+ok(loop.round_wanted(tmp) is True, "once error backoff expires, open dashboard resumes")
+settings_module.LAYER_3 = True
+
 paths["LOOKING_FILE"].unlink(missing_ok=True)
 pb.write_json(paths["OVERRIDES_FILE"], {})
 ok.done()

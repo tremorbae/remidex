@@ -137,8 +137,15 @@ def friends_page(body):
 def fetch_friends(site, handle):
     friends = []
     for page in range(1, 1000):
+        if page > 1:
+            site.wait(DELAY)
         query = urllib.parse.urlencode({"username": handle, "page": page, "limit": 50})
-        status, body = site.api("GET", f"/api/profile/friends?{query}")
+        status, body = 0, None
+        for attempt in range(3):
+            status, body = site.api("GET", f"/api/profile/friends?{query}")
+            if status != 429 or attempt == 2:
+                break
+            site.wait(RATE_LIMIT_BACKOFF)
         if status != 200 or not isinstance(body, dict):
             raise RuntimeError(f"could not load friends page {page} (HTTP {status})")
         handles, more = friends_page(body)
@@ -355,12 +362,19 @@ def poke_next(site, state, settings):
 
     friends = state.get("friends") or []
     if not friends or time.time() - state.get("friends_fetched_at", 0) >= FRIENDS_REFRESH:
-        friends = fetch_friends(site, handle)
-        state["friends"], state["friends_fetched_at"] = friends, time.time()
-        requested = state.setdefault("friend_requested", {})
-        for who in [h for h in friends if h in requested]:  # the site doesn't say when someone accepts, but here they are
-            del requested[who]
-            log(f"~{who} (friend): accepted your friend request.")
+        try:
+            friends = fetch_friends(site, handle)
+            state["friends"], state["friends_fetched_at"] = friends, time.time()
+            requested = state.setdefault("friend_requested", {})
+            for who in [h for h in friends if h in requested]:  # the site doesn't say when someone accepts, but here they are
+                del requested[who]
+                log(f"~{who} (friend): accepted your friend request.")
+        except RuntimeError as e:
+            log(f"Friends: {e}; trying again in a few minutes.")
+            state["friends_fetched_at"] = time.time() - FRIENDS_REFRESH + 180
+            write_json(STATE_FILE, state)
+            if not friends:
+                return None
     write_json(STATE_FILE, state)
 
     counts = today(state)
@@ -458,6 +472,10 @@ def discover(site, state):
             status, body = site.api("GET", f"/api/profile/friends?username={quoted}&page={page}&limit=50")
             pages += 1
             site.wait(DELAY)
+            if status == 429:
+                known.discard(state["handle"])
+                write_json(EVERYONE_FILE, {"known": sorted(known), "crawled": sorted(crawled)})
+                return known
             if status != 200:
                 break
             handles, more = friends_page(body)

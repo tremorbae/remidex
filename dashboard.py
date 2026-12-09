@@ -130,7 +130,7 @@ def fetch_once(url, local):
         return None
 
 
-_live, _no_picture, _live_friends = {}, {}, {}  # handle -> (when, profile); handle -> when pic missing; handle -> (when, [friends])
+_live, _no_picture, _live_friends, _live_friends_cooldown = {}, {}, {}, {}  # handle -> (when, profile); handle -> when pic missing; handle -> (when, [friends]); handle -> retry_at
 _live_lock, _live_friends_lock, _picture_turns = threading.Lock(), threading.Lock(), threading.Semaphore(8)  # up to 8 pictures fetched from RemiliaNET at a time
 
 
@@ -139,19 +139,24 @@ def live_friends(handle, fresh=False):
     seconds unless fresh=True). None if it couldn't be read."""
     if not handle:
         return None
-    if not fresh:
-        with _live_friends_lock:
-            hit = _live_friends.get(handle)
-        if hit and time.time() - hit[0] < FRIENDS_LIVE_FOR:
-            return hit[1]
+    with _live_friends_lock:
+        if time.time() < _live_friends_cooldown.get(handle, 0):
+            return None
+        hit = _live_friends.get(handle)
+    if not fresh and hit and time.time() - hit[0] < FRIENDS_LIVE_FOR:
+        return hit[1]
     handles = []
     for page in range(1, 41):
+        if page > 1:
+            time.sleep(0.2)
         query = urllib.parse.urlencode({"username": handle, "page": page, "limit": 50})
         try:
             request = urllib.request.Request(f"{bot.SITE}/api/profile/friends?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"})
             with urllib.request.urlopen(request, timeout=4) as r:
                 body = json.load(r)
         except (OSError, ValueError, AttributeError):
+            with _live_friends_lock:
+                _live_friends_cooldown[handle] = time.time() + 180
             return None
         if not isinstance(body, dict):
             return None

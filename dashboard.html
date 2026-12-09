@@ -1678,7 +1678,7 @@ function toggleProfile(open = !$("pdrop").classList.contains("open")) {
   $("pdrop").classList.toggle("open", open); $("me").classList.toggle("open", open);
   clearInterval(meTimer);
   if (!open) { editing = false; meSearch = null; if (!editAsked) editNote = null; }
-  if (open) { toggleNotes(false); toggleThemes(false); meSig = ""; renderProfile(); loadMe(true); meTimer = setInterval(loadMe, 20000); }  // live while it's open
+  if (open) { toggleNotes(false); toggleThemes(false); meSig = ""; renderProfile(); loadMe(!(me?.friends?.length)); meTimer = setInterval(loadMe, 20000); }  // live while it's open
 }
 $("me").addEventListener("click", e => { e.stopPropagation(); toggleProfile(); });
 $("pdrop").addEventListener("click", e => e.stopPropagation());  // a click inside it (even on a button it then redraws) doesn't close it
