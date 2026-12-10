@@ -6,6 +6,8 @@ name: Test and deploy
 on:
   push:
     branches: [main]
+permissions:
+  contents: read
 concurrency:
   group: deploy  # (one at a time, in order)
   cancel-in-progress: false
@@ -14,6 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install DB driver
+        run: pip install --no-cache-dir "psycopg2-binary>=2.9.9,<3.0"
       - name: Test
         run: python3 tests/run.py
       - name: Deploy

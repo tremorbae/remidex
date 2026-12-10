@@ -42,4 +42,14 @@ ok(stats.get("junk_cube_t1 from @junk + @junk", {}).get("outs", {}).get(cube) ==
 logs.clear()
 pb.note_outside_crafts(game({nectar: 1, ladybug: 1, green: 14, tin: 1}, [H(tin, 3, 20)]), game({monarch: 1, green: 13, tin: 1}, [H(tin, 4, 25)]), {})
 ok(not any("verified a recipe" in l for l in logs), "the verified line comes only the first time a recipe works")
+
+# ---- learn_from_log parses "(by you, on RemiliaNET...)" lines and "Spotted St. John's Wort"
+from remidex import recipes as _recipes  # noqa: E402
+m_you = _recipes.CRAFT_LINE.search("BeetleCraft: Assemble Smiley Pebble + Smiley Pebble -> Junk Cube (by you, on RemiliaNET).")
+m_you_smash = _recipes.CRAFT_LINE.search("BeetleCraft: Smash Nectar + Ladybug -> Monarch (by you, on RemiliaNET; Tin Hammer at 20% break chance). The hammer shattered!")
+m_wort = _recipes.CRAFT_LINE.search("BeetleCraft: Assemble Nectar + Spotted St. John's Wort -> Spotted St. John's Wort (sacrificing a Green Beetle).")
+ok(m_you and m_you[3] == "Junk Cube"
+   and m_you_smash and m_you_smash[3] == "Monarch"
+   and m_wort and m_wort[3] == "Spotted St. John's Wort",
+   f"CRAFT_LINE handles manual RemiliaNET crafts and periods inside item names ({m_you and m_you[3]}, {m_wort and m_wort[3]})")
 ok.done()

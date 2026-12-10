@@ -306,4 +306,97 @@ e_state["craft_check_at"] = 0
 pb.beetlecraft(CraftSite("SUCCESS"), e_state, settings)
 ok("craft_error" not in e_state and "craft_failures" not in e_state,
    "a successful craft clears craft_error and craft_failures")
+
+# ---- Medium severity security & dashboard hardening
+# 1. Site.download only attaches Cookie / Authorization for SITE's origin
+seen_reqs = []
+real_dl_open = browser.urllib.request.urlopen
+
+
+def capture_dl_open(req, timeout=None):
+    seen_reqs.append(req)
+    class _RawResp:
+        status = 200
+        def read(self, n=None):
+            return b"ok"
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    return _RawResp()
+
+
+browser.urllib.request.urlopen = capture_dl_open
+try:
+    dl_site = browser.Site(cookies_file=tmp / "dl_cookies.json")
+    dl_site.cookies = {"authToken": "secret-jwt", "session": "abc"}
+    dl_site.download("/pfp.png")
+    dl_site.download("https://cdn.example.com/pfp.png")
+finally:
+    browser.urllib.request.urlopen = real_dl_open
+ok(len(seen_reqs) == 2
+   and seen_reqs[0].get_header("Authorization") == "Bearer secret-jwt"
+   and seen_reqs[0].get_header("Cookie") is not None
+   and seen_reqs[1].get_header("Authorization") is None
+   and seen_reqs[1].get_header("Cookie") is None,
+   "Site.download strips Cookie and Authorization for non-SITE origins")
+
+# 2. Negative Content-Length returns 400; multi-tab /api/looking + /api/leaving preserves sibling tabs; /api/lock allows unlocking at MAX_LOCKED; restore_backup validates types
+orig_ovr, orig_state, orig_look = pb.OVERRIDES_FILE, pb.STATE_FILE, pb.LOOKING_FILE
+dash_ovr, dash_state, dash_look = tmp / "dash_overrides.json", tmp / "dash_state.json", tmp / "dash_looking.json"
+support.patch(OVERRIDES_FILE=dash_ovr, STATE_FILE=dash_state, LOOKING_FILE=dash_look)
+try:
+    import http.client as _hc
+    import http.server as _hs
+    import threading as _th
+    neg_srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+    _th.Thread(target=neg_srv.serve_forever, daemon=True).start()
+    try:
+        conn = _hc.HTTPConnection("127.0.0.1", neg_srv.server_address[1], timeout=5)
+        conn.request("POST", "/api/looking", headers={
+            "Host": f"127.0.0.1:{port}",
+            "Content-Type": "application/json",
+            "Origin": f"http://127.0.0.1:{port}",
+            "Content-Length": "-5",
+        })
+        neg_status = conn.getresponse().status
+        conn.close()
+        ok(neg_status == 400, f"negative Content-Length rejected with 400 ({neg_status})")
+    finally:
+        neg_srv.shutdown()
+
+    # /api/lock allows unlocking when already at MAX_LOCKED
+    max_locked = [f"item_{i}" for i in range(dashboard.MAX_LOCKED)]
+    pb.write_json(dash_ovr, {"locked": list(max_locked)})
+    unlock_status, _, _ = ask("/api/lock", {"key": "item_0", "locked": False}, origin=f"http://127.0.0.1:{port}")
+    ok(unlock_status == 200 and "item_0" not in pb.read_json(dash_ovr).get("locked", []),
+       f"/api/lock permits unlocking when at MAX_LOCKED ({unlock_status})")
+
+    # Multi-tab /api/looking + /api/leaving preserves sibling tabs
+    pb.write_json(dash_look, {})
+    s1 = ask("/api/looking", {"tab": "tabA"}, origin=f"http://127.0.0.1:{port}")[0]
+    s2 = ask("/api/looking", {"tab": "tabB"}, origin=f"http://127.0.0.1:{port}")[0]
+    s3 = ask("/api/leaving", {"tab": "tabA"}, origin=f"http://127.0.0.1:{port}")[0]
+    look_doc = pb.read_json(dash_look)
+    ok(s1 == 204 and s2 == 204 and s3 == 204
+       and "tabA" not in look_doc.get("tabs", {})
+       and "tabB" in look_doc.get("tabs", {})
+       and look_doc.get("at", 0) > 0,
+       f"closing one tab preserves other open tabs ({look_doc})")
+
+    # restore_backup rejects malformed overrides and preserves needs_login
+    pb.write_json(dash_state, {"needs_login": True})
+    bad_err = None
+    try:
+        bad_err = dashboard.restore_backup({"overrides": {"goal_paused": "nope"}})
+        bad_rejected = bool(bad_err)
+    except ValueError as e:
+        bad_err = str(e)
+        bad_rejected = True
+    ok(bad_rejected, f"restore_backup rejects non-bool overrides fields ({bad_err})")
+    dashboard.restore_backup({"overrides": {"goal_paused": False}, "state": {"needs_login": False}})
+    ok(pb.read_json(dash_state).get("needs_login") is True,
+       "restore_backup preserves server-controlled needs_login flag")
+finally:
+    support.patch(OVERRIDES_FILE=orig_ovr, STATE_FILE=orig_state, LOOKING_FILE=orig_look)
 ok.done()

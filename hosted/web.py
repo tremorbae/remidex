@@ -61,16 +61,33 @@ HANDLE = re.compile(r"^[a-z0-9_]{1,40}$")  # a RemiliaNET handle, as a folder na
 # Invites come from REMIDEX_INVITES (static env var) and Neon (DATABASE_URL, refreshed periodically).
 DATABASE_URL = os.environ.get("DATABASE_URL")  # Neon connection string
 INVITE_REFRESH = int(os.environ.get("REMIDEX_INVITE_REFRESH") or 60)  # seconds between Neon re-fetches
-ADMINS = {h.strip().lstrip("~").lower() for h in (os.environ.get("REMIDEX_ADMINS") or os.environ.get("REMIDEX_INVITES") or "").split(",") if h.strip() and h.strip() != "*"}  # who can manage invites
+def _parse_handles(raw):
+    return [h.strip().lstrip("~").lower() for h in (raw or "").split(",") if h.strip() and h.strip() != "*"]
+
+
+_explicit_admins = _parse_handles(os.environ.get("REMIDEX_ADMINS"))
+ADMINS = set(_explicit_admins or _parse_handles(os.environ.get("REMIDEX_INVITES"))[:1])  # who can manage invites
 ADMIN_CODE = (os.environ.get("REMIDEX_ADMIN_CODE") or "").strip().upper()
 
 _invites_lock = threading.Lock()
 INVITES = set()  # the invite cache (env + Neon); mutated in place
-INVITE_DETAILS = {}  # handle -> {"code": str or None}
+INVITE_DETAILS = {}  # handle -> {"code": str or None, "claimed": bool}
 INVITE_CODES = {}  # code.upper() -> handle.lower()
+_pending_invite_deletes = set()  # handles deleted locally while Neon was unreachable
 _db = None  # Neon connection, lazy
 _db_lock = threading.RLock()
 _synced_hashes = {}  # key -> sha256 of last synced JSON payload
+
+
+def _reset_db():
+    """Close and clear the cached Neon connection (caller holds _db_lock)."""
+    global _db
+    if _db is not None:
+        try:
+            _db.close()
+        except Exception:
+            pass
+        _db = None
 
 
 def env_invites():
@@ -83,33 +100,30 @@ def db_connect():
     global _db
     if not DATABASE_URL:
         return None
-    try:
-        import psycopg2
-        if _db is not None and not _db.closed:
-            try:
-                with _db.cursor() as cur:
-                    cur.execute("SELECT 1")
-            except Exception:
+    with _db_lock:
+        try:
+            import psycopg2
+            if _db is not None and not _db.closed:
                 try:
-                    _db.close()
+                    with _db.cursor() as cur:
+                        cur.execute("SELECT 1")
+                    _db.commit()
                 except Exception:
-                    pass
-                _db = None
-        if _db is None or _db.closed:
-            _db = psycopg2.connect(DATABASE_URL)
-        return _db
-    except ImportError:
-        log("Website: psycopg2 not installed; install it to use Neon invites.")
-        return None
-    except Exception as e:
-        log(f"Website: can't reach Neon ({type(e).__name__}: {e}); using cached invites.")
-        _db = None
-        return None
+                    _reset_db()
+            if _db is None or _db.closed:
+                _db = psycopg2.connect(DATABASE_URL)
+            return _db
+        except ImportError:
+            log("Website: psycopg2 not installed; install it to use Neon invites.")
+            return None
+        except Exception as e:
+            log(f"Website: can't reach Neon ({type(e).__name__}: {e}); using cached invites.")
+            _reset_db()
+            return None
 
 
 def ensure_invites_table():
     """Create Neon tables (invites, sessions, user_state, shared_state) if they aren't there yet."""
-    global _db
     with _db_lock:
         db = db_connect()
         if not db:
@@ -119,9 +133,11 @@ def ensure_invites_table():
                 cur.execute("""CREATE TABLE IF NOT EXISTS invites (
                     handle TEXT PRIMARY KEY,
                     code TEXT,
+                    claimed BOOLEAN DEFAULT FALSE,
                     added_at TIMESTAMPTZ DEFAULT NOW()
                 )""")
                 cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS code TEXT")
+                cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS claimed BOOLEAN DEFAULT FALSE")
                 cur.execute("""CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
                     handle TEXT NOT NULL,
@@ -144,7 +160,7 @@ def ensure_invites_table():
                 db.rollback()
             except Exception:
                 pass
-            _db = None
+            _reset_db()
             log(f"Website: couldn't create/update Neon tables ({type(e).__name__}: {e}).")
 
 
@@ -157,25 +173,49 @@ def collect_user_snapshot(home):
         "overrides": read_json(home / "overrides.json"),
         "state": read_json(home / "state.json"),
         "quests": read_json(home / "dashboard" / "quests.json"),
+        "views": read_json(home / "dashboard" / "views.json"),
+        "social": read_json(home / "dashboard" / "social.json"),
         "daily": snap.get("daily") or [],
         "streak": snap.get("streak"),
+        "views_seen": snap.get("views_seen") or [],
     }
 
 
+def _needs_json_restore(path):
+    if not path.exists():
+        return True
+    try:
+        return path.stat().st_size == 0
+    except OSError:
+        return True
+
+
+def _db_empty(db_path):
+    if not db_path.exists():
+        return True
+    try:
+        existing = store.export_snapshot(db_path)
+        return not (existing.get("daily") or existing.get("streak") is not None or existing.get("views_seen"))
+    except Exception:
+        return False
+
+
 def apply_user_snapshot(home, data):
-    """Writes missing/empty user state files from a Neon snapshot into home (non-destructive if already on disk)."""
+    """Writes missing/empty user state files from a Neon snapshot into home (non-destructive if already populated)."""
     if not isinstance(data, dict):
         return False
     restored = False
     home.mkdir(parents=True, exist_ok=True)
     for name, rel in (("cookies", home / "cookies.json"), ("overrides", home / "overrides.json"),
-                      ("state", home / "state.json"), ("quests", home / "dashboard" / "quests.json")):
+                      ("state", home / "state.json"), ("quests", home / "dashboard" / "quests.json"),
+                      ("views", home / "dashboard" / "views.json"), ("social", home / "dashboard" / "social.json")):
         val = data.get(name)
-        if isinstance(val, dict) and val and not rel.exists():
+        if isinstance(val, dict) and val and _needs_json_restore(rel):
             write_json(rel, val)
             restored = True
-    if (data.get("daily") or data.get("streak") is not None) and not (home / "remidex.db").exists():
-        store.import_snapshot(data, home / "remidex.db")
+    db_path = home / "remidex.db"
+    if (data.get("daily") or data.get("streak") is not None or data.get("views_seen")) and _db_empty(db_path):
+        store.import_snapshot(data, db_path)
         restored = True
     return restored
 
@@ -212,17 +252,16 @@ def sync_user_to_db(home):
                 db.rollback()
             except Exception:
                 pass
-            _db = None
+            _reset_db()
             log(f"Website: couldn't sync ~{handle} to Neon ({type(e).__name__}: {e}).")
 
 
 def sync_shared_to_db():
-    """Syncs shared recipe stats & removed recipes to Neon when changed."""
-    global _db
+    """Syncs shared recipe stats, removed recipes, and seed markers to Neon when changed."""
     if not DATABASE_URL:
         return
     items = {}
-    for key, path in (("craft_stats", recipes.CRAFT_STATS_FILE), ("removed_recipes", recipes.REMOVED_FILE)):
+    for key, path in (("craft_stats", recipes.CRAFT_STATS_FILE), ("removed_recipes", recipes.REMOVED_FILE), ("seeded", SEEDED_FILE)):
         if path.exists():
             data = read_json(path)
             if isinstance(data, dict) and data:
@@ -251,13 +290,12 @@ def sync_shared_to_db():
                 db.rollback()
             except Exception:
                 pass
-            _db = None
+            _reset_db()
             log(f"Website: couldn't sync shared state to Neon ({type(e).__name__}: {e}).")
 
 
 def restore_all_from_db():
     """Restores sessions, user folders, and shared recipe state from Neon on ephemeral container startup."""
-    global _db
     if not DATABASE_URL:
         return
     with _db_lock:
@@ -272,8 +310,13 @@ def restore_all_from_db():
                 db_users = cur.fetchall()
                 cur.execute("SELECT key, payload FROM shared_state")
                 db_shared = cur.fetchall()
+            db.commit()
         except Exception as e:
-            _db = None
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _reset_db()
             log(f"Website: couldn't restore state from Neon ({type(e).__name__}: {e}).")
             return
 
@@ -300,10 +343,11 @@ def restore_all_from_db():
             restored_users += 1
         _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
-    shared_paths = {"craft_stats": recipes.CRAFT_STATS_FILE, "removed_recipes": recipes.REMOVED_FILE}
+    shared_paths = {"craft_stats": recipes.CRAFT_STATS_FILE, "removed_recipes": recipes.REMOVED_FILE, "seeded": SEEDED_FILE}
+    restored_shared = set()
     for key, payload in db_shared:
         path = shared_paths.get(key)
-        if not path or path.exists():
+        if not path or not _needs_json_restore(path):
             continue
         try:
             data = json.loads(payload)
@@ -311,7 +355,14 @@ def restore_all_from_db():
             continue
         if isinstance(data, dict) and data:
             write_json(path, data)
+            restored_shared.add(key)
             _synced_hashes[f"shared:{key}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    # Migration guard: if Neon had craft_stats from before seeded.json was persisted, don't re-add seed counts onto it
+    if "craft_stats" in restored_shared and "seeded" not in restored_shared and not SEEDED_FILE.exists():
+        mark = _seed_mark()
+        if mark:
+            write_json(SEEDED_FILE, {"added": [mark]})
 
     if restored_users or db_sessions:
         log(f"Website: restored {restored_users} user(s) and {len(db_sessions)} session(s) from Neon.")
@@ -329,13 +380,14 @@ def load_invites_from_disk():
                 h = str(k).strip().lstrip("~").lower()
                 if not h:
                     continue
-                code = None
+                code, claimed = None, False
                 if isinstance(v, dict):
                     c = v.get("code")
                     code = str(c).strip().upper() if c else None
+                    claimed = bool(v.get("claimed"))
                 elif isinstance(v, str):
                     code = v.strip().upper() or None
-                details[h] = {"code": code}
+                details[h] = {"code": code, "claimed": claimed}
             return details
     except Exception as e:
         log(f"Website: couldn't read invites from disk ({type(e).__name__}: {e}).")
@@ -347,7 +399,8 @@ def save_invites_to_disk():
     try:
         DATA.mkdir(parents=True, exist_ok=True)
         with _invites_lock:
-            data = {h: {"code": (INVITE_DETAILS.get(h) or {}).get("code")} for h in INVITES}
+            data = {h: {"code": (INVITE_DETAILS.get(h) or {}).get("code"),
+                        "claimed": bool((INVITE_DETAILS.get(h) or {}).get("claimed"))} for h in INVITES}
         write_json(INVITES_FILE, data)
     except Exception as e:
         log(f"Website: couldn't save invites to disk ({type(e).__name__}: {e}).")
@@ -355,27 +408,60 @@ def save_invites_to_disk():
 
 def load_invites_from_db():
     """All invited handles and details from Neon (or None if Neon couldn't be reached)."""
-    global _db
-    db = db_connect()
-    if not db:
+    if not DATABASE_URL:
         return None
-    try:
-        with db.cursor() as cur:
-            cur.execute("SELECT handle, code FROM invites")
-            details = {}
-            for row in cur.fetchall():
-                h = row[0].strip().lstrip("~").lower()
-                code = row[1].strip().upper() if row[1] else None
-                details[h] = {"code": code}
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            return None
+        try:
+            with db.cursor() as cur:
+                cur.execute("SELECT handle, code, COALESCE(claimed, FALSE) FROM invites")
+                details = {}
+                for row in cur.fetchall():
+                    h = row[0].strip().lstrip("~").lower()
+                    code = row[1].strip().upper() if row[1] else None
+                    details[h] = {"code": code, "claimed": bool(row[2])}
+            db.commit()
             return details
-    except Exception as e:
-        log(f"Website: couldn't read invites from Neon ({type(e).__name__}: {e}).")
-        _db = None
-        return None
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            log(f"Website: couldn't read invites from Neon ({type(e).__name__}: {e}).")
+            _reset_db()
+            return None
+
+
+def _flush_pending_invite_deletes():
+    """Retries Neon deletes that failed earlier so refresh_invites doesn't resurrect removed users."""
+    with _invites_lock:
+        pending = list(_pending_invite_deletes)
+    if not pending or not DATABASE_URL:
+        return
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            return
+        try:
+            with db.cursor() as cur:
+                cur.execute("DELETE FROM invites WHERE handle = ANY(%s)", (pending,))
+            db.commit()
+            with _invites_lock:
+                _pending_invite_deletes.difference_update(pending)
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _reset_db()
+            log(f"Website: couldn't flush invite deletes to Neon ({type(e).__name__}: {e}).")
 
 
 def refresh_invites():
     """Re-sync the invite cache from Neon, disk, and env (called on startup and periodically)."""
+    _flush_pending_invite_deletes()
     db_inv = load_invites_from_db()
     disk_inv = load_invites_from_disk()
     new_admin_codes = {}
@@ -384,14 +470,19 @@ def refresh_invites():
         combined = dict(disk_inv)
         if db_inv is not None:
             for h, info in db_inv.items():
+                if h in _pending_invite_deletes:
+                    continue
                 if h in combined and not (info or {}).get("code") and (combined[h] or {}).get("code"):
                     pass
                 else:
-                    combined[h] = info
+                    combined[h] = {
+                        "code": (info or {}).get("code"),
+                        "claimed": bool((info or {}).get("claimed") or (combined.get(h) or {}).get("claimed")),
+                    }
         else:
             for h in INVITES:
-                if h not in combined:
-                    combined[h] = INVITE_DETAILS.get(h, {"code": None})
+                if h not in combined and h not in _pending_invite_deletes:
+                    combined[h] = INVITE_DETAILS.get(h, {"code": None, "claimed": False})
 
         INVITES.clear()
         INVITE_DETAILS.clear()
@@ -404,46 +495,48 @@ def refresh_invites():
                 INVITE_CODES[info["code"].upper()] = h
 
         for h in env_set:
-            INVITE_DETAILS.setdefault(h, {"code": None})
+            INVITE_DETAILS.setdefault(h, {"code": None, "claimed": False})
 
         # Ensure every admin has an invite code
         for adm in sorted(ADMINS):
             if adm not in INVITES:
                 continue
-            curr_code = (INVITE_DETAILS.get(adm) or {}).get("code")
+            curr = INVITE_DETAILS.get(adm) or {}
+            curr_code = curr.get("code")
             if ADMIN_CODE:
                 if curr_code != ADMIN_CODE:
-                    INVITE_DETAILS[adm] = {"code": ADMIN_CODE}
+                    INVITE_DETAILS[adm] = {"code": ADMIN_CODE, "claimed": True}
                     INVITE_CODES[ADMIN_CODE] = adm
                     new_admin_codes[adm] = ADMIN_CODE
             elif not curr_code:
                 alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
                 code = f"REMI-{''.join(secrets.choice(alphabet) for _ in range(6))}"
-                INVITE_DETAILS[adm] = {"code": code}
+                INVITE_DETAILS[adm] = {"code": code, "claimed": True}
                 INVITE_CODES[code.upper()] = adm
                 new_admin_codes[adm] = code
-                log(f"Website: [ADMIN KEY] Permanent invite code for ~{adm}: {code} (set REMIDEX_ADMIN_CODE in Render to customize).")
+                log(f"Website: generated permanent invite code for admin ~{adm} (set REMIDEX_ADMIN_CODE to customize).")
 
     save_invites_to_disk()
 
-    if new_admin_codes:
-        db = db_connect()
-        if db:
-            try:
-                with db.cursor() as cur:
-                    for adm, code in new_admin_codes.items():
-                        cur.execute("""INSERT INTO invites (handle, code)
-                                       VALUES (%s, %s)
-                                       ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code""",
-                                    (adm, code))
-                db.commit()
-            except Exception as e:
+    if new_admin_codes and DATABASE_URL:
+        with _db_lock:
+            db = db_connect()
+            if db:
                 try:
-                    db.rollback()
-                except Exception:
-                    pass
-                _db = None
-                log(f"Website: couldn't save admin code to Neon ({type(e).__name__}: {e}).")
+                    with db.cursor() as cur:
+                        for adm, code in new_admin_codes.items():
+                            cur.execute("""INSERT INTO invites (handle, code, claimed)
+                                           VALUES (%s, %s, TRUE)
+                                           ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code, claimed = TRUE""",
+                                        (adm, code))
+                    db.commit()
+                except Exception as e:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    _reset_db()
+                    log(f"Website: couldn't save admin code to Neon ({type(e).__name__}: {e}).")
 
     log(f"Website: invite list refreshed ({len(INVITES)} invited, {len(INVITE_CODES)} codes).")
 
@@ -456,103 +549,121 @@ def invited(handle):
 
 def generate_invite_code(handle):
     """Generate and store a permanent invite code for this handle."""
-    global _db
     name = str(handle or "").strip().lstrip("~").lower()
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     suffix = "".join(secrets.choice(alphabet) for _ in range(6))
     code = f"REMI-{suffix}"
     with _invites_lock:
+        _pending_invite_deletes.discard(name)
         INVITES.add(name)
         old_code = (INVITE_DETAILS.get(name) or {}).get("code")
         if old_code and old_code.upper() in INVITE_CODES:
             del INVITE_CODES[old_code.upper()]
-        INVITE_DETAILS[name] = {"code": code}
+        claimed = is_admin(name) or (USERS_DIR / name).exists()
+        INVITE_DETAILS[name] = {"code": code, "claimed": claimed}
         INVITE_CODES[code.upper()] = name
     save_invites_to_disk()
-    db = db_connect()
-    if db:
-        try:
-            with db.cursor() as cur:
-                cur.execute("""INSERT INTO invites (handle, code)
-                               VALUES (%s, %s)
-                               ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code""",
-                            (name, code))
-            db.commit()
-            log(f"Website: generated invite code {code} for ~{name}.")
-        except Exception as e:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            _db = None
-            log(f"Website: couldn't save invite code for ~{name} to Neon ({e}); kept in cache.")
+    if DATABASE_URL:
+        with _db_lock:
+            db = db_connect()
+            if db:
+                try:
+                    with db.cursor() as cur:
+                        cur.execute("""INSERT INTO invites (handle, code, claimed)
+                                       VALUES (%s, %s, %s)
+                                       ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code, claimed = EXCLUDED.claimed""",
+                                    (name, code, claimed))
+                    db.commit()
+                    log(f"Website: generated invite code for ~{name}.")
+                except Exception as e:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    _reset_db()
+                    log(f"Website: couldn't save invite code for ~{name} to Neon ({type(e).__name__}: {e}); kept in cache.")
     return code
 
 
 def add_invite(handle):
     """Add a handle to the invite list (cache + disk + Neon if configured). Returns whether it worked."""
-    global _db
     name = str(handle or "").strip().lstrip("~").lower()
     with _invites_lock:
+        _pending_invite_deletes.discard(name)
         INVITES.add(name)
-        INVITE_DETAILS.setdefault(name, {"code": None})
+        INVITE_DETAILS.setdefault(name, {"code": None, "claimed": False})
     save_invites_to_disk()
-    db = db_connect()
-    if not db:
+    if not DATABASE_URL:
         log(f"Website: invited ~{name} (cache + disk, no Neon).")
         return True
-    try:
-        with db.cursor() as cur:
-            cur.execute("""INSERT INTO invites (handle, code)
-                           VALUES (%s, NULL)
-                           ON CONFLICT (handle) DO NOTHING""",
-                        (name,))
-        db.commit()
-        log(f"Website: invited ~{name}.")
-        return True
-    except Exception as e:
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            log(f"Website: invited ~{name} (cache + disk, Neon offline).")
+            return True
         try:
-            db.rollback()
-        except Exception:
-            pass
-        _db = None
-        log(f"Website: couldn't save ~{name} to Neon ({type(e).__name__}: {e}); kept in cache.")
-        return True
+            with db.cursor() as cur:
+                cur.execute("""INSERT INTO invites (handle, code, claimed)
+                               VALUES (%s, NULL, FALSE)
+                               ON CONFLICT (handle) DO NOTHING""",
+                            (name,))
+            db.commit()
+            log(f"Website: invited ~{name}.")
+            return True
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _reset_db()
+            log(f"Website: couldn't save ~{name} to Neon ({type(e).__name__}: {e}); kept in cache.")
+            return True
 
 
 def remove_invite(handle):
     """Remove a handle and its code from the invite list."""
-    global _db
     name = str(handle or "").strip().lstrip("~").lower()
     with _invites_lock:
         INVITES.discard(name)
         info = INVITE_DETAILS.pop(name, None)
         if info and info.get("code"):
             INVITE_CODES.pop(info["code"].upper(), None)
+        for c in [k for k, v in INVITE_CODES.items() if v == name]:
+            del INVITE_CODES[c]
     save_invites_to_disk()
     sessions.drop(handle=name)
     home = USERS_DIR / name
     if home.exists():
         scheduler.hold(home)
         desks.stop(home)
-    db = db_connect()
-    if not db:
+    if not DATABASE_URL:
         log(f"Website: uninvited ~{name} (cache + disk, no Neon).")
         return True
-    try:
-        with db.cursor() as cur:
-            cur.execute("DELETE FROM invites WHERE handle = %s", (name,))
-        db.commit()
-        log(f"Website: uninvited ~{name}.")
-        return True
-    except Exception as e:
+    with _db_lock:
+        db = db_connect()
+        if not db:
+            with _invites_lock:
+                _pending_invite_deletes.add(name)
+            log(f"Website: uninvited ~{name} (cache + disk; queued Neon delete).")
+            return True
         try:
-            db.rollback()
-        except Exception:
-            pass
-        _db = None
-        log(f"Website: couldn't remove ~{name} from Neon ({type(e).__name__}: {e}); kept out of cache.")
-        return True
+            with db.cursor() as cur:
+                cur.execute("DELETE FROM invites WHERE handle = %s", (name,))
+            db.commit()
+            with _invites_lock:
+                _pending_invite_deletes.discard(name)
+            log(f"Website: uninvited ~{name}.")
+            return True
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            _reset_db()
+            with _invites_lock:
+                _pending_invite_deletes.add(name)
+            log(f"Website: couldn't remove ~{name} from Neon ({type(e).__name__}: {e}); queued delete.")
+            return True
 
 
 def is_admin(handle):
@@ -579,6 +690,8 @@ DESK_START = 25  # how long a dashboard gets to start (seconds)
 SIGN_IN_KEPT = 15 * 60  # a sign-in's folder is kept this long (to show how it went), then cleared away
 SIGN_IN_TIME = 8 * 60  # a sign-in counts toward SIGN_INS_MOST this long (it takes about one, plus typing a code)
 SIGN_INS_MOST = int(os.environ.get("REMIDEX_SIGN_INS") or 2)  # each opens a browser
+DESKS_MOST = max(1, int(os.environ.get("REMIDEX_DESKS") or 25))  # dashboards running at once
+DESK_LOG_BYTES = 1024 * 1024  # rotate dashboard.log before it grows past 1 MB
 SIGN_INS_PER_ADDRESS = (6, 15 * 60)  # sign-ins started from one address, at most, in this many seconds (RemiliaNET's accounts' sake)
 ROUND_LIMIT = 30 * 60  # a round still going after this long is stopped (rounds end on their own long before)
 LOOK_EVERY = 30  # the housekeeping's pace (seconds)
@@ -615,6 +728,35 @@ def stop(proc):
         proc.wait()
 
 
+def stop_procs(procs, timeout=4.0):
+    """Stops many subprocess groups concurrently within timeout seconds before SIGKILLing stragglers."""
+    live = [p for p in procs if p is not None and p.poll() is None]
+    for p in live:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + timeout
+    for p in live:
+        if p.poll() is not None:
+            continue
+        left = deadline - time.time()
+        if left > 0:
+            try:
+                p.wait(timeout=left)
+                continue
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=1)
+        except Exception:
+            pass
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -638,7 +780,6 @@ class Sessions:
 
     @staticmethod
     def _db_upsert(token_hash, entry):
-        global _db
         if not DATABASE_URL:
             return
         with _db_lock:
@@ -657,11 +798,10 @@ class Sessions:
                     db.rollback()
                 except Exception:
                     pass
-                _db = None
+                _reset_db()
 
     @staticmethod
     def _db_delete(keys):
-        global _db
         if not DATABASE_URL or not keys:
             return
         with _db_lock:
@@ -677,7 +817,7 @@ class Sessions:
                     db.rollback()
                 except Exception:
                     pass
-                _db = None
+                _reset_db()
 
     def new(self, handle):
         token = secrets.token_urlsafe(32)
@@ -737,6 +877,17 @@ class Desk:
         self.used, self.busy, self.ready = time.time(), 0, threading.Event()
 
 
+def _open_log(path):
+    """Creates parent directories, rotates past DESK_LOG_BYTES, and opens path in append binary mode."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists() and path.stat().st_size > DESK_LOG_BYTES:
+            path.replace(path.with_name(f"{path.name}.old"))
+    except OSError:
+        pass
+    return open(path, "ab")
+
+
 class Desks:
     """The dashboards running now: one per folder, started when asked for, stopped when nobody has used it for a while."""
 
@@ -745,17 +896,31 @@ class Desks:
 
     def port(self, home):
         """The port of home's dashboard, started if it isn't running. Raises RuntimeError if it won't start."""
+        evicted_procs = []
         with self.lock:
             desk = self.desks.get(home)
             if desk is None or (desk.proc and desk.proc.poll() is not None):
+                for h, d in list(self.desks.items()):
+                    if h != home and d.proc and d.proc.poll() is not None:
+                        self.desks.pop(h, None)
+                live = {h: d for h, d in self.desks.items() if h != home}
+                if len(live) >= DESKS_MOST:
+                    idle = sorted(((d.used, h) for h, d in live.items() if d.busy <= 0))
+                    need = len(live) - DESKS_MOST + 1
+                    if len(idle) < need:
+                        raise RuntimeError("too many dashboards open")
+                    for _, h in idle[:need]:
+                        evicted_procs.append(self.desks.pop(h).proc)
                 desk = self.desks[home] = Desk(home)
-                (home / "logs").mkdir(parents=True, exist_ok=True)
-                with open(home / "logs" / "dashboard.log", "ab") as out:
+                with _open_log(home / "logs" / "dashboard.log") as out:
                     desk.proc = subprocess.Popen(DESK_COMMAND, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=out,
                                                  stderr=subprocess.STDOUT, start_new_session=True,
-                                                 env={**os.environ, "REMIDEX_HOME": str(home), "REMIDEX_PORT": str(desk.port)})
+                                                 env={**os.environ, "REMIDEX_HOME": str(home), "REMIDEX_PORT": str(desk.port),
+                                                      "REMIDEX_NO_FEED_WATCH": "1"})
                 threading.Thread(target=self.wait_for, args=(desk,), daemon=True).start()
             desk.used = time.time()
+        if evicted_procs:
+            stop_procs(evicted_procs)
         if not desk.ready.is_set():
             try:
                 socket.create_connection(("127.0.0.1", desk.port), timeout=0.2).close()
@@ -802,8 +967,9 @@ class Desks:
             self.stop(home)
 
     def stop_all(self):
-        for home in list(self.desks):
-            self.stop(home)
+        with self.lock:
+            procs = [self.desks.pop(h).proc for h in list(self.desks)]
+        stop_procs(procs)
 
 
 class Scheduler(threading.Thread):
@@ -829,25 +995,27 @@ class Scheduler(threading.Thread):
         stop(proc)
 
     def start_round(self, home):
-        log_file = home / "logs" / dashboard.LOG_FILE.name
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "ab") as out:
+        with _open_log(home / "logs" / dashboard.LOG_FILE.name) as out:
             return subprocess.Popen(ROUND_COMMAND, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=out,
                                     stderr=subprocess.STDOUT, start_new_session=True, env={**os.environ, "REMIDEX_HOME": str(home)})
 
     def look(self):
         """One look: rounds that have ended are let go (one going on too long is stopped), and new ones start."""
+        timed_out = []
+        now = time.time()
         with self.lock:
             for home, (proc, started) in list(self.rounds.items()):
                 if proc.poll() is not None:
                     del self.rounds[home]
-                elif time.time() - started > ROUND_LIMIT:
+                elif now - started > ROUND_LIMIT:
                     look_file = home / "dashboard_open.json"
-                    if look_file.exists() and loop.someone_looking(look_file):
-                        continue  # user still has the app open: let the round continue
+                    if look_file.exists() and loop.someone_looking(look_file) and now - started <= ROUND_LIMIT * 2:
+                        continue  # user still has the app open: allow up to 2x ROUND_LIMIT
                     log(f"Scheduler: stopped a round going on too long (~{home.name}).")
-                    stop(proc)
-                    del self.rounds[home]
+                    timed_out.append(self.rounds.pop(home)[0])
+        if timed_out:
+            stop_procs(timed_out)
+        with self.lock:
             everyone = homes()
             self.turn = (self.turn + 1) % max(1, len(everyone))
             for home in everyone[self.turn:] + everyone[:self.turn]:  # (everyone gets to go first in turn)
@@ -869,7 +1037,8 @@ class Scheduler(threading.Thread):
                         self.rounds[home] = (self.start_round(home), time.time())
                     except Exception as e:
                         log(f"Scheduler: couldn't start round for ~{home.name} ({type(e).__name__}: {e}).")
-        write_json(SCHEDULER_FILE, {"at": time.time(), "rounds": len(self.rounds), "most": self.most})
+            round_count = len(self.rounds)
+        write_json(SCHEDULER_FILE, {"at": time.time(), "rounds": round_count, "most": self.most})
 
     def run(self):
         while True:
@@ -880,8 +1049,9 @@ class Scheduler(threading.Thread):
             time.sleep(TICK)
 
     def stop_all(self):
-        for home in list(self.rounds):
-            self.stop(home)
+        with self.lock:
+            procs = [self.rounds.pop(h)[0] for h in list(self.rounds)]
+        stop_procs(procs)
 
 
 class SignIn:
@@ -985,7 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
         """(RemiDex sign-in token, the person's folder), or (None, None)."""
         token = self.cookies().get(COOKIE)
         handle = sessions.who(token)
-        home = USERS_DIR / handle if handle and invited(handle) else None  # (not invited any more: signed out)
+        home = USERS_DIR / handle if handle and HANDLE.fullmatch(handle) and invited(handle) else None  # (not invited any more: signed out)
         return (token, home) if home and home.is_dir() else (None, None)
 
     def our_host(self):
@@ -1113,35 +1283,84 @@ class Handler(BaseHTTPRequestHandler):
                 if not mine:
                     return self.answer_json({"signed_in": signed_in(home), "running": True, "step": None, "error": None, "attempt": said.get("attempt"), "hue": 204})
                 actual_handle = str(said["handle"]).strip().lstrip("~").lower()
-                if not invited(actual_handle):
-                    is_valid_via_code = False
-                    if getattr(run, "code", None):
+                run_code = str(getattr(run, "code", None) or "").strip().upper()
+                with _invites_lock:
+                    open_invites = "*" in INVITES
+                    actual_invited = actual_handle in INVITES
+                    actual_code = ((INVITE_DETAILS.get(actual_handle) or {}).get("code") or "").strip().upper()
+                if not open_invites and actual_invited:
+                    if actual_code and run_code != actual_code:
+                        desks.stop(run.home)
+                        shutil.rmtree(run.home, ignore_errors=True)
+                        log(f"Website: rejected ~{actual_handle} (invite code mismatch).")
+                        return self.answer_json({**said, "signed_in": False, "running": False, "error": "Valid invite code required for this account"},
+                                                cookies=[self.cookie(PENDING, "", 0)])
+                    if actual_code:
                         with _invites_lock:
-                            code_target = INVITE_CODES.get(run.code)
-                        if code_target and invited(code_target):
-                            is_valid_via_code = True
+                            if actual_handle in INVITE_DETAILS:
+                                INVITE_DETAILS[actual_handle]["claimed"] = True
+                        save_invites_to_disk()
+                        if DATABASE_URL:
+                            with _db_lock:
+                                db = db_connect()
+                                if db:
+                                    try:
+                                        with db.cursor() as cur:
+                                            cur.execute("UPDATE invites SET claimed = TRUE WHERE handle = %s", (actual_handle,))
+                                        db.commit()
+                                    except Exception:
+                                        try:
+                                            db.rollback()
+                                        except Exception:
+                                            pass
+                                        _reset_db()
+                elif not open_invites and not actual_invited:
+                    is_valid_via_code = False
+                    code_target = None
+                    if run_code and HANDLE.fullmatch(actual_handle):
+                        with _invites_lock:
+                            code_target = INVITE_CODES.get(run_code)
+                            target_info = INVITE_DETAILS.get(code_target) or {}
+                            if (code_target and code_target in INVITES and not is_admin(code_target)
+                                    and not target_info.get("claimed") and not (USERS_DIR / code_target).exists()):
+                                is_valid_via_code = True
 
                     if is_valid_via_code:
-                        log(f"Website: linking authenticated handle ~{actual_handle} to invite code {run.code} (original target: ~{getattr(run, 'target_handle', '')}).")
-                        add_invite(actual_handle)
+                        log(f"Website: claiming invite code for authenticated handle ~{actual_handle} (placeholder: ~{code_target}).")
+                        keep_placeholder = bool(code_target and code_target != actual_handle and code_target in env_invites())
+                        remove_placeholder = bool(code_target and code_target != actual_handle and not keep_placeholder)
                         with _invites_lock:
-                            INVITE_DETAILS[actual_handle] = {"code": run.code}
-                            INVITE_CODES[run.code] = actual_handle
+                            _pending_invite_deletes.discard(actual_handle)
+                            INVITES.add(actual_handle)
+                            INVITE_DETAILS[actual_handle] = {"code": run_code, "claimed": True}
+                            INVITE_CODES[run_code] = actual_handle
+                            if keep_placeholder:
+                                INVITE_DETAILS[code_target] = {"code": None, "claimed": False}
+                            elif remove_placeholder:
+                                INVITES.discard(code_target)
+                                INVITE_DETAILS.pop(code_target, None)
                         save_invites_to_disk()
-                        db = db_connect()
-                        if db:
-                            try:
-                                with db.cursor() as cur:
-                                    cur.execute("""INSERT INTO invites (handle, code)
-                                                   VALUES (%s, %s)
-                                                   ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code""",
-                                                (actual_handle, run.code))
-                                db.commit()
-                            except Exception:
-                                try:
-                                    db.rollback()
-                                except Exception:
-                                    pass
+                        if DATABASE_URL:
+                            with _db_lock:
+                                db = db_connect()
+                                if db:
+                                    try:
+                                        with db.cursor() as cur:
+                                            if remove_placeholder:
+                                                cur.execute("DELETE FROM invites WHERE handle = %s", (code_target,))
+                                            elif keep_placeholder:
+                                                cur.execute("UPDATE invites SET code = NULL, claimed = FALSE WHERE handle = %s", (code_target,))
+                                            cur.execute("""INSERT INTO invites (handle, code, claimed)
+                                                           VALUES (%s, %s, TRUE)
+                                                           ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code, claimed = TRUE""",
+                                                        (actual_handle, run_code))
+                                        db.commit()
+                                    except Exception:
+                                        try:
+                                            db.rollback()
+                                        except Exception:
+                                            pass
+                                        _reset_db()
                     else:
                         desks.stop(run.home)
                         shutil.rmtree(run.home, ignore_errors=True)
@@ -1174,14 +1393,17 @@ class Handler(BaseHTTPRequestHandler):
                     code_target = INVITE_CODES.get(provided_code, "")
                 if code_target:
                     target_handle = code_target
-            if "*" not in INVITES and not (target_handle and invited(target_handle)):
-                return self.answer(403, b"RemiDex is invite-only right now")
+                elif not invited("*"):
+                    return self.answer_json({"error": "Valid invite code required to sign in"}, status=403)
             with _invites_lock:
+                open_invites = "*" in INVITES
+                target_ok = open_invites or (bool(target_handle) and target_handle in INVITES)
                 info = INVITE_DETAILS.get(target_handle, {})
                 stored_code = (info.get("code") or "").strip().upper()
-            if stored_code:
-                if provided_code != stored_code:
-                    return self.answer_json({"error": "Valid invite code required to sign in"}, status=403)
+            if not target_ok:
+                return self.answer(403, b"RemiDex is invite-only right now")
+            if not open_invites and stored_code and provided_code != stored_code:
+                return self.answer_json({"error": "Valid invite code required to sign in"}, status=403)
             address = self.address()
             with signins_lock:
                 recent = [t for t in started_from.get(address, []) if time.time() - t < SIGN_INS_PER_ADDRESS[1]]
@@ -1288,8 +1510,8 @@ class Handler(BaseHTTPRequestHandler):
         if blocked:
             return blocked
         handle = path.split("/api/invites/", 1)[-1].split("?", 1)[0].strip().lstrip("~").lower()
-        if not handle:
-            return self.answer_json({"error": "handle required"}, status=400)
+        if not handle or not HANDLE.fullmatch(handle):
+            return self.answer_json({"error": "valid handle required"}, status=400)
         if is_admin(handle):
             return self.answer_json({"error": "cannot remove an admin from invites"}, status=400)
         ok = remove_invite(handle)
@@ -1409,14 +1631,25 @@ SEED_DIR = ROOT / "seed"  # recipe results from before the website (the old app'
 SEEDED_FILE = SHARED_DIR / "seeded.json"  # fingerprints of the seed files already added
 
 
+def _seed_files():
+    return [SEED_DIR / "craft_stats.json", SEED_DIR / "removed_recipes.json"]
+
+
+def _seed_mark():
+    files = _seed_files()
+    if not any(f.exists() for f in files):
+        return None
+    return hashlib.sha256(b"".join(f.read_bytes() if f.exists() else b"-" for f in files)).hexdigest()
+
+
 def add_seed():
     """Adds the recipe results in seed/ (craft_stats.json, removed_recipes.json) to everyone's shared ones, once: the
     counts are added to what everyone's crafts have shown since (see recipes.add_results). A fingerprint of the files
     keeps a restart from adding them again."""
-    files = [SEED_DIR / "craft_stats.json", SEED_DIR / "removed_recipes.json"]
-    if not any(f.exists() for f in files):
+    mark = _seed_mark()
+    if not mark:
         return
-    mark = hashlib.sha256(b"".join(f.read_bytes() if f.exists() else b"-" for f in files)).hexdigest()
+    files = _seed_files()
     done = read_json(SEEDED_FILE).get("added") or []
     if mark in done:
         return
@@ -1463,12 +1696,15 @@ def drop_root():
     import pwd
     try:
         user = pwd.getpwnam("remidex")
-    except KeyError:
-        return
+    except KeyError as e:
+        raise RuntimeError("remidex user missing; refusing to run as root") from e
     DATA.mkdir(parents=True, exist_ok=True)
-    if DATA.stat().st_uid != user.pw_uid:
-        for path in [DATA, *DATA.rglob("*")]:
-            os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
+    for path in [DATA, *DATA.rglob("*")]:
+        try:
+            if path.lstat().st_uid != user.pw_uid:
+                os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
     os.setgroups([])
     os.setgid(user.pw_gid)
     os.setuid(user.pw_uid)
@@ -1480,9 +1716,9 @@ def main():
     drop_root()
     for folder in (DATA, USERS_DIR, SHARED_DIR, SIGNING_IN_DIR):
         folder.mkdir(parents=True, exist_ok=True)
-    add_seed()
     ensure_invites_table()  # make sure Neon tables exist (invites, sessions, user_state, shared_state)
-    restore_all_from_db()   # restore ephemeral disk state from Neon on cold start
+    restore_all_from_db()   # restore ephemeral disk state from Neon before seeding so Neon stats aren't overwritten
+    add_seed()
     sessions = Sessions(SESSIONS_FILE)
     scheduler = Scheduler(rounds_most())
     scheduler.start()
@@ -1493,10 +1729,19 @@ def main():
     threading.Thread(target=warm_art_cache, daemon=True).start()  # pre-fetch catalog item icons
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     server.daemon_threads = True
+    leaving = threading.Event()
 
     def leave(*_):
+        if leaving.is_set():
+            return
+        leaving.set()
         scheduler.stop_all()
         desks.stop_all()
+        for home in homes():
+            sync_user_to_db(home)
+        sync_shared_to_db()
+        with _db_lock:
+            _reset_db()
         os._exit(0)
     signal.signal(signal.SIGTERM, leave)
     log(f"Website: RemiDex on port {PORT} for {', '.join(sorted(HOSTS))}; {scheduler.most} rounds at once; {len(homes())} people; "

@@ -1,6 +1,9 @@
 """What the bot writes down for the dashboard: the game state, the history, pictures and notes."""
 
+import os
 import sqlite3
+import tempfile
+import threading
 import time
 import urllib.request
 
@@ -82,6 +85,20 @@ def keep_history():
         log(f"History: couldn't read the log ({e}).")
 
 
+def _write_bytes_atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
 def cache_for_dashboard(site):
     """Saves what the dashboard shows but can't fetch itself, since it needs your sign-in: your theme and profile
     picture, and the icon and card art of each item you've found. Only fetches what's new or missing."""
@@ -94,7 +111,7 @@ def cache_for_dashboard(site):
     if pfp_url and (pfp_url != (saved.get("profile_pic_url") or saved.get("pfpUrl")) or not (DASH_DIR / "pfp").exists()):
         picture = site.download(pfp_url)
         if picture:
-            (DASH_DIR / "pfp").write_bytes(picture)
+            _write_bytes_atomic(DASH_DIR / "pfp", picture)
     if look != saved:
         write_json(DASH_DIR / "look.json", look)
 
@@ -116,7 +133,7 @@ def cache_for_dashboard(site):
             picture = site.download(path)
             fetched += 1
             if picture:
-                local.write_bytes(picture)
+                _write_bytes_atomic(local, picture)
                 missing.pop(path, None)
             else:
                 missing[path] = time.time()
@@ -125,33 +142,36 @@ def cache_for_dashboard(site):
 
 
 def save_picture(site, handle, url):
-    """Keeps someone's profile picture for the dashboard, once. Returns whether it had to try downloading it."""
+    """Keeps someone's profile picture for the dashboard, refreshing after 7 days. Returns whether it had to try downloading it."""
     if not isinstance(handle, str) or not handle.replace("_", "").isalnum() or not isinstance(url, str):
         return False
     local = PEOPLE_PICS / handle
-    if local.exists():
-        return False
+    try:
+        if local.exists() and time.time() - local.stat().st_mtime < 7 * 86400:
+            return False
+    except OSError:
+        pass
     if url.startswith("/"):
         picture = site.download(url)
     elif url.startswith("https://pfp.remilia.net/"):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as r:
-                picture = r.read()
+                picture = r.read(10 * 1024 * 1024)
         except OSError:
             picture = None
     else:
         return False
     if picture:
-        PEOPLE_PICS.mkdir(parents=True, exist_ok=True)
-        local.write_bytes(picture)
+        _write_bytes_atomic(local, picture)
     return True
 
 
-def read_notes(site, kind, saved):
+def read_notes(site, kind, saved, first=None):
     """Adds one kind of notification to saved (by id), reading back far enough to fill the list the first time and
     just the newest page after that. Returns whether the site answered. (The site doesn't filter every kind: asked
     for friend_accept it sends all kinds, so each notification's own type is checked.)"""
-    first = not any(v.get("type", "page_view") == kind for v in saved.values())
+    if first is None:
+        first = not any(v.get("type", "page_view") == kind for v in saved.values())
     for page in range(1, (VIEWS_KEPT // 50 if first else 1) + 1):
         status, body = site.api("GET", f"/api/notifications?type={kind}&page={page}&limit=50")
         if status != 200 or not isinstance(body, dict):

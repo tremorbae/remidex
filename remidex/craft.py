@@ -45,6 +45,7 @@ from remidex.recipes import (
     usable,
 )
 from remidex.says import SCREEN, craft_says
+from remidex.settings import current_settings
 from remidex.state import save_game
 from remidex.beetle import beetle_action
 
@@ -267,9 +268,12 @@ def beetlecraft(site, state, settings):
     book = recipe_book()[0]
     learn_from_log(Bag(game, cards))
     off = state.setdefault("craft_off", {})  # recipe label -> until when it's switched off
-    for label in [k for k, until in off.items() if until - time.time() > 365 * 86400 and recipe_named(k)]:
+    for label in [k for k, until in off.items() if isinstance(until, (int, float)) and until - time.time() > 365 * 86400 and recipe_named(k)]:
         remove_recipe(label)  # switched off for good before such recipes were removed
         log(f"BeetleCraft: removed a recipe the game said doesn't exist ({label}).")
+    now_off = time.time()
+    for label in [k for k, until in off.items() if not isinstance(until, (int, float)) or until <= now_off or (until - now_off > 365 * 86400 and not recipe_named(k))]:
+        del off[label]
     crafted, next_check, shown = 0, CRAFT_CHECK, False
     while crafted < CRAFTS_PER_RUN:
         bag, slot3 = Bag(game, cards), bool(game.get("crafting_slot3_unlocked"))
@@ -321,6 +325,9 @@ def beetlecraft(site, state, settings):
         elif message == "INVALID_RECIPE":
             off[label] = time.time() + FOR_GOOD
             remove_recipe(label, what)
+            book = recipe_book()[0]
+            settings = current_settings()
+            saved = stamp(OVERRIDES_FILE)
             log(f"BeetleCraft: {what}: NOTHING HAPPENED, so this recipe doesn't exist; it's been removed from the recipe book.{broke}")
         elif message == "ALREADY_OWNED":
             off[label] = time.time() + 86400

@@ -68,6 +68,8 @@ REMILIA_FEED_FILE = SHARED_DIR / "remilia_activity.json"  # RemiliaNET's newest 
 FEED_SHOWN = 60  # events kept for it
 VIEWS_LOGGED_EVERY = 3600  # the bot's own profile views go in the log as one line this often at most (they were most of it)
 _VIEWS = {"n": 0, "since": 0.0}
+_DISCOVER_UNTIL = {"at": 0.0}  # cooldown after HTTP 429 in discover()
+MAX_EVERYONE = 5000  # cap everyone.json growth
 
 
 def cache_profile_views(site, state):
@@ -83,8 +85,19 @@ def cache_profile_views(site, state):
     state["views_check_at"] = time.time() + VIEWS_CHECK
     fetched = 0
     for kinds, file in ((("page_view",), "views.json"), (SOCIAL_NOTES, "social.json")):
-        saved = {v["id"]: v for v in read_json(DASH_DIR / file).get("notes", []) if isinstance(v, dict) and v.get("id")}
-        if not all([read_notes(site, kind, saved) for kind in kinds]) and not saved:
+        existing = read_json(DASH_DIR / file)
+        saved = {v["id"]: v for v in existing.get("notes", []) if isinstance(v, dict) and v.get("id")}
+        seeded = set(existing.get("seeded") or [])
+        if existing.get("fetched_at") and not seeded:
+            seeded.update(v.get("type", "page_view") for v in saved.values())
+        ok_all = True
+        for kind in kinds:
+            is_first = kind not in seeded and not any(v.get("type", "page_view") == kind for v in saved.values())
+            if read_notes(site, kind, saved, first=is_first):
+                seeded.add(kind)
+            else:
+                ok_all = False
+        if not ok_all and not saved and not seeded:
             continue
         for counted_file, kind, counter in COUNTED:  # views of your profile and pokes you've received, all time
             if file == counted_file:
@@ -100,7 +113,7 @@ def cache_profile_views(site, state):
             if fetched >= ICONS_PER_RUN:
                 break
             fetched += save_picture(site, note["handle"], note.get("pfpUrl"))
-        write_json(DASH_DIR / file, {"notes": newest, "fetched_at": time.time()})
+        write_json(DASH_DIR / file, {"notes": newest, "seeded": sorted(seeded), "fetched_at": time.time()})
     status, profile = look_up(site, state["handle"]) if state.get("handle") else (0, None)
     user = (profile or {}).get("user") if status == 200 else None
     if isinstance(user, dict):  # your own achievements, and which you picked to show on your profile, in that order
@@ -175,9 +188,12 @@ def poke(site, friend, next_poke_at):
                 remaining = viewer.get("pokeCooldownSeconds") or 0
                 next_poke_at[friend] = time.time() + (min(remaining, COOLDOWN) + 5 if remaining > 0 else UNKNOWN_COOLDOWN_RETRY)
                 return "cooldown"
-            if attempt < MAX_RETRIES:
+            if profile_status != 429 and attempt == 0:
                 site.wait(RATE_LIMIT_BACKOFF)
                 continue
+            log(f"~{friend}: rate limited (HTTP 429); backing off.")
+            next_poke_at[friend] = time.time() + FAILED_RETRY
+            return "failed"
 
         log(f"~{friend}: failed with {http_error(status, body)}")
         next_poke_at[friend] = time.time() + FAILED_RETRY
@@ -288,6 +304,9 @@ def accept_requests(site, state):
         return
     state["accept_check_at"] = time.time() + VIEWS_CHECK
     status, body = site.api("GET", "/api/profile/friends/incoming?page=1&limit=50")
+    if status == 429:
+        log("Friends: rate limited while checking incoming friend requests; trying again later.")
+        return
     if status != 200 or not isinstance(body, dict):
         return
     global_users = as_dict(as_dict(body.get("global")).get("users"))
@@ -305,6 +324,9 @@ def accept_requests(site, state):
             _record_friend(state, handle)
             log(f"~{handle} (friend): accepted their friend request.")
             save_picture(site, handle, pfp)
+        elif status == 429:
+            log("Friends: rate limited while accepting requests; pausing until next check.")
+            break
         else:
             log(f"~{handle} (other): couldn't accept their friend request ({http_error(status, answer)}).")
         site.wait(DELAY)
@@ -360,8 +382,13 @@ def poke_next(site, state, settings):
     state.pop("needs_login", None)
     next_poke_at = state.setdefault("next_poke_at", {})
 
+    now = time.time()
+    for h in [k for k, v in next_poke_at.items() if not isinstance(v, (int, float)) or v <= now]:
+        del next_poke_at[h]
+
     friends = state.get("friends") or []
-    if not friends or time.time() - state.get("friends_fetched_at", 0) >= FRIENDS_REFRESH:
+    fetched_at = state.get("friends_fetched_at", 0)
+    if (not friends and not fetched_at) or now - fetched_at >= FRIENDS_REFRESH:
         try:
             friends = fetch_friends(site, handle)
             state["friends"], state["friends_fetched_at"] = friends, time.time()
@@ -373,7 +400,7 @@ def poke_next(site, state, settings):
             log(f"Friends: {e}; trying again in a few minutes.")
             state["friends_fetched_at"] = time.time() - FRIENDS_REFRESH + 180
             write_json(STATE_FILE, state)
-            if not friends:
+            if not friends and not read_json(EVERYONE_FILE).get("known"):
                 return None
     write_json(STATE_FILE, state)
 
@@ -386,7 +413,7 @@ def poke_next(site, state, settings):
 
     not_others = set(friends) | {handle}
     others = set(read_json(EVERYONE_FILE).get("known", [])) - not_others
-    if (settings["pokes"] or settings["friend_requests"]) and len(due(others)) < DISCOVER_BELOW:  # nothing to find them for otherwise
+    if (settings["pokes"] or settings["friend_requests"]) and len(due(others)) < DISCOVER_BELOW and time.time() >= _DISCOVER_UNTIL["at"]:  # nothing to find them for otherwise
         others = discover(site, state) - not_others
     friends_due, others_due = due(friends), due(others)
     queue = friends_due + others_due
@@ -473,8 +500,13 @@ def discover(site, state):
             pages += 1
             site.wait(DELAY)
             if status == 429:
+                _DISCOVER_UNTIL["at"] = time.time() + 300
                 known.discard(state["handle"])
+                if len(known) > MAX_EVERYONE:
+                    known = set(sorted(known)[-MAX_EVERYONE:])
+                crawled &= known
                 write_json(EVERYONE_FILE, {"known": sorted(known), "crawled": sorted(crawled)})
+                log("Discover: rate limited (HTTP 429); trying again in 5 minutes.")
                 return known
             if status != 200:
                 break
@@ -484,6 +516,9 @@ def discover(site, state):
                 break
         crawled.add(handle)
     known.discard(state["handle"])
+    if len(known) > MAX_EVERYONE:
+        known = set(sorted(known)[-MAX_EVERYONE:])
+    crawled &= known
     write_json(EVERYONE_FILE, {"known": sorted(known), "crawled": sorted(crawled)})
     return known
 
@@ -563,12 +598,15 @@ def watch_feed():
                         continue  # one garbled message: skip it, keep the connection
                     share_feed(events, time.time(), recent)
         except socket.timeout:
-            pass  # a quiet feed; just reconnect
+            time.sleep(FEED_RECONNECT)
+            continue  # a quiet feed; just reconnect
         except (OSError, ValueError) as e:
             drops += 1
+            code = getattr(e, "code", None)
+            wait = min(300, FEED_RECONNECT * (2 ** min(drops - 1, 5))) if (code in (429, 500, 502, 503, 504) or drops > 1) else FEED_RECONNECT
             if drops > 1 or not isinstance(e, ConnectionResetError):  # the site drops the stream now and then; that alone isn't news
-                log(f"feed: disconnected ({e}), reconnecting in {FEED_RECONNECT}s")
-        time.sleep(FEED_RECONNECT)
+                log(f"feed: disconnected ({e}), reconnecting in {wait}s")
+            time.sleep(wait)
 
 
 def view_profile(site, handle):

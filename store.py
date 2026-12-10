@@ -150,14 +150,17 @@ def ingest_log(path):
             row["smashes"] += smashed
             row["hammers_broken"] += broke
         add_days(db, days)
-        db.executemany("INSERT OR IGNORE INTO cheeseman(stamp, line) VALUES (?, ?)", handed)
+        if handed:
+            db.executemany("INSERT OR IGNORE INTO cheeseman(stamp, line) VALUES (?, ?)", handed)
+            db.execute("DELETE FROM cheeseman WHERE rowid IN (SELECT rowid FROM cheeseman ORDER BY stamp DESC LIMIT -1 OFFSET 5000)")
         if streak is not None:
             set_meta(db, "streak", streak)
         set_meta(db, "log_offset", offset + complete)
         db.execute("COMMIT")
         return lines
     except Exception:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
     finally:
         db.close()
@@ -196,7 +199,8 @@ def trim_log(path, most=LOG_MOST, keep=LOG_KEEP):
         db.execute("COMMIT")
         return True
     except Exception:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
     finally:
         db.close()
@@ -242,9 +246,11 @@ def record_views(notes, column="viewed_you"):
                 db.execute("INSERT OR IGNORE INTO daily(day) VALUES (?)", (day,))
                 db.execute(f"UPDATE daily SET {column} = {column} + ? WHERE day = ?", (count - (row[0] if row else 0), day))
                 db.execute("INSERT INTO views_seen(id, count) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET count = excluded.count", (note_id, count))
+        db.execute("DELETE FROM views_seen WHERE rowid IN (SELECT rowid FROM views_seen ORDER BY rowid DESC LIMIT -1 OFFSET 2000)")
         db.execute("COMMIT")
     except sqlite3.Error:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
     finally:
         db.close()
@@ -328,23 +334,29 @@ DAY_KEY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def export_snapshot(path=None):
-    """Exports daily counters and cheese streak for lossless backup."""
+    """Exports daily counters, cheese streak, and seen view/poke notification counts for lossless backup."""
     db = connect(path)
     try:
         rows = db.execute(f"SELECT day, {', '.join(COUNTERS)} FROM daily ORDER BY day").fetchall()
         daily = [{"day": r[0], **dict(zip(COUNTERS, r[1:]))} for r in rows]
         streak_val = get_meta(db, "streak")
-        return {"daily": daily, "streak": int(streak_val) if streak_val and str(streak_val).isdigit() else None}
+        views = db.execute("SELECT id, count FROM views_seen ORDER BY id").fetchall()
+        return {
+            "daily": daily,
+            "streak": int(streak_val) if streak_val and str(streak_val).isdigit() else None,
+            "views_seen": [{"id": r[0], "count": r[1]} for r in views],
+        }
     finally:
         db.close()
 
 
 def import_snapshot(data, path=None):
-    """Restores daily counters (keeping max of existing vs imported) and cheese streak."""
+    """Restores daily counters (keeping max of existing vs imported), cheese streak, and seen notification counts."""
     if not isinstance(data, dict):
         return
     daily = data.get("daily")
     streak_val = data.get("streak")
+    views_seen = data.get("views_seen")
     db = connect(path)
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -356,16 +368,25 @@ def import_snapshot(data, path=None):
                 db.execute("INSERT OR IGNORE INTO daily(day) VALUES (?)", (day,))
                 for name in COUNTERS:
                     val = entry.get(name)
-                    if type(val) is int and val > 0:
+                    if type(val) is int and 0 < val < 2 ** 63:
                         db.execute(f"UPDATE daily SET {name} = MAX({name}, ?) WHERE day = ?", (val, day))
-        if type(streak_val) is int and streak_val >= 0:
+        if type(streak_val) is int and 0 <= streak_val < 2 ** 63:
             curr = get_meta(db, "streak")
             curr_i = int(curr) if curr and str(curr).isdigit() else 0
             if streak_val > curr_i:
                 set_meta(db, "streak", streak_val)
+        if isinstance(views_seen, list):
+            for entry in views_seen:
+                if not isinstance(entry, dict):
+                    continue
+                nid, cnt = entry.get("id"), entry.get("count")
+                if isinstance(nid, str) and nid and type(cnt) is int and 0 <= cnt < 2 ** 63:
+                    db.execute("INSERT INTO views_seen(id, count) VALUES (?, ?) "
+                               "ON CONFLICT(id) DO UPDATE SET count = MAX(views_seen.count, excluded.count)", (nid, cnt))
         db.execute("COMMIT")
     except sqlite3.Error:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
     finally:
         db.close()

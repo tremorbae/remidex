@@ -478,11 +478,11 @@ SPECIES_ORDER = MITHRIL_SPECIALS + ["goliath", "stag", "bombardier"] + ADAMANTIN
 GOALS = {
     "junk_cube": ["junk_cube_t1"], "tesseract": ["junk_cube_t2"], "slot3": ["slot3"], "pollens": POLLENS, "artifacts": ARTIFACTS,
     **{f"hammer_{i}": [f"hammer_t{i}"] for i in range(1, 6)}, "full_rack": [f"own:{h}" for h in HAMMERS],
-    "species_10": SPECIES_ORDER, "species_20": SPECIES_ORDER,
+    "species_10": MITHRIL_SPECIALS, "species_20": SPECIES_ORDER[:-1],
     "mithril": [["monarch", "pond"]], "adamantine": [["stag", "goliath", "bombardier"]], "diamond": ["mars_rhino"],
     "goliath": ["goliath"], "stag": ["stag"], "bombardier": ["bombardier"],
     "mithril_specials": MITHRIL_SPECIALS, "adamantine_specials": ADAMANTINE_SPECIALS, "mars_rhino": ["mars_rhino"], "black_lotus": ["black_lotus"],
-    "trophy_1": ["trophy_chinese_coin"], "trophy_5": ["trophy_" + t for t in TRINKET_ORDER[:6]], "trophy_all": ["trophy_" + t for t in TRINKET_ORDER],
+    "trophy_1": ["trophy_chinese_coin"], "trophy_5": ["trophy_" + t for t in ("chinese_coin", "prism", "roman_dodeca", "oriental_fan", "thumb_drive")], "trophy_all": ["trophy_" + t for t in TRINKET_ORDER],
     "stradivarius": ["trophy_stradivarius"], "remilianet_id": ["trophy_remilianet_id"], "pinned": ["pinned"],
     "tin_pollen": ["pollen_common"], "bronze_pollen": ["pollen_uncommon"], "mithril_pollen": ["pollen_rare"], "adamantine_pollen": ["pollen_super_rare"],
     **{k: [k] for k in ("nectar", "cattail", "pinecone", "moss", "gunpowder", "monarch", "pond", *SPECIES_FLOWERS, *ADAMANTINE_FLOWERS)},

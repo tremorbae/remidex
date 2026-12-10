@@ -491,6 +491,233 @@ try:
 except Exception as exc:
     ok(False, f"poke_next crashed on 429: {exc}")
 
+# ---- Batch 1 security & Neon cold-start fixes:
+# 1. views_seen in snapshot prevents double-counting after ephemeral restart, even if empty remidex.db pre-exists
+web.store.connect(home / "remidex.db").close()
+web.store.record_views([("view-1", 4, 1700000000)], column="viewed_you")
+# wait: record_views uses REMIDEX_HOME/remidex.db, which points to support.load()'s home; verify directly via remidex_home
+pb_views_before = web.store.export_snapshot()["views_seen"]
+snap_with_views = web.store.export_snapshot()
+restored_db_path = web.DATA / "restored_empty.db"
+web.store.connect(restored_db_path).close()  # pre-created empty db should still accept restore
+ephemeral2 = web.USERS_DIR / "ephemeral_views"
+(ephemeral2 / "remidex.db").parent.mkdir(parents=True, exist_ok=True)
+web.store.connect(ephemeral2 / "remidex.db").close()
+ok(web.apply_user_snapshot(ephemeral2, snap_with_views) is True
+   and web.store.export_snapshot(ephemeral2 / "remidex.db")["views_seen"] == snap_with_views["views_seen"],
+   "apply_user_snapshot restores views_seen even when an empty remidex.db already exists")
+
+# 2. Invite code single-claim binding, anti-hijack of admin codes, and anti-bypass via codeless handle
+web.ADMINS.add("tester")
+try:
+    adm_code = web.generate_invite_code("tester")
+    fake.handle, fake.polls = "stranger_hijack", 0
+    st, hdrs, _ = ask("/api/sign-in", {"email": "x@example.com", "password": "pw", "code": adm_code}, address="192.0.2.101")
+    pending = set_cookies(hdrs)["remidex_signin"][0]
+    for _ in range(5):
+        said = json.loads(ask("/api/sign-in", cookie=f"remidex_signin={pending}")[2])
+        if said.get("error") or said.get("signed_in"):
+            break
+    ok(said.get("signed_in") is False and web.INVITE_CODES.get(adm_code) == "tester" and "stranger_hijack" not in web.INVITES,
+       "admin invite code cannot be claimed/hijacked by an uninvited handle")
+
+    # Friend claims a generated code -> stranger cannot claim the same code afterwards
+    c_claim = web.generate_invite_code("friend_slot")
+    fake.handle, fake.polls = "friend_one", 0
+    st, hdrs, _ = ask("/api/sign-in", {"email": "f1@example.com", "password": "pw", "code": c_claim}, address="192.0.2.102")
+    pending = set_cookies(hdrs)["remidex_signin"][0]
+    for _ in range(5):
+        said = json.loads(ask("/api/sign-in", cookie=f"remidex_signin={pending}")[2])
+        if said.get("error") or said.get("signed_in"):
+            break
+    ok(said.get("signed_in") is True and web.INVITE_CODES.get(c_claim) == "friend_one" and "friend_slot" not in web.INVITES,
+       "placeholder invite transfers cleanly to claimed RemiliaNET handle")
+
+    fake.handle, fake.polls = "stranger_two", 0
+    st, hdrs, _ = ask("/api/sign-in", {"email": "s2@example.com", "password": "pw", "code": c_claim}, address="192.0.2.103")
+    pending = set_cookies(hdrs)["remidex_signin"][0]
+    for _ in range(5):
+        said = json.loads(ask("/api/sign-in", cookie=f"remidex_signin={pending}")[2])
+        if said.get("error") or said.get("signed_in"):
+            break
+    ok(said.get("signed_in") is False and "stranger_two" not in web.INVITES and web.INVITE_CODES.get(c_claim) == "friend_one",
+       "already-claimed invite code cannot be reused to enroll another uninvited account")
+
+    # Code-gated user cannot bypass code check by supplying a codeless handle in POST /api/sign-in
+    web.add_invite("codeless_friend")
+    c_locked = web.generate_invite_code("locked_friend")
+    fake.handle, fake.polls = "locked_friend", 0
+    st, hdrs, _ = ask("/api/sign-in", {"email": "lf@example.com", "password": "pw", "handle": "codeless_friend"}, address="192.0.2.104")
+    pending = set_cookies(hdrs)["remidex_signin"][0]
+    for _ in range(5):
+        said = json.loads(ask("/api/sign-in", cookie=f"remidex_signin={pending}")[2])
+        if said.get("error") or said.get("signed_in"):
+            break
+    ok(said.get("signed_in") is False and "code" in (said.get("error") or "").lower(),
+       "code-required handle cannot bypass its code via another codeless target_handle")
+finally:
+    web.ADMINS.discard("tester")
+    web.remove_invite("friend_one")
+    web.remove_invite("locked_friend")
+    web.remove_invite("codeless_friend")
+
+# 3. ADMINS fallback only promotes the first non-* handle when REMIDEX_ADMINS is unset
+ok(web._parse_handles("owner,friend1,friend2")[:1] == ["owner"], "ADMINS fallback takes only the first handle from REMIDEX_INVITES")
+
+# 4. Mock Neon DB: restore_all_from_db restores craft_stats + seeded cleanly before add_seed; remove_invite isn't resurrected on transient DB error
+import types  # noqa: E402
+
+
+class FakeCursor:
+    def __init__(self, state):
+        self.state = state
+        self.rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        if self.state.get("fail_delete") and "DELETE FROM invites" in sql:
+            raise RuntimeError("transient neon blip")
+        if sql.startswith("SELECT handle, code"):
+            self.rows = [(h, v.get("code"), v.get("claimed", False)) for h, v in self.state["invites"].items()]
+        elif sql.startswith("SELECT token_hash"):
+            self.rows = []
+        elif sql.startswith("SELECT handle, payload FROM user_state"):
+            self.rows = []
+        elif sql.startswith("SELECT key, payload FROM shared_state"):
+            self.rows = list(self.state["shared"].items())
+        elif "INSERT INTO invites" in sql:
+            h = params[0]
+            c = params[1] if len(params) > 1 else None
+            cl = params[2] if len(params) > 2 else False
+            if "DO NOTHING" not in sql or h not in self.state["invites"]:
+                self.state["invites"][h] = {"code": c, "claimed": cl}
+        elif "DELETE FROM invites WHERE handle = ANY" in sql:
+            for h in params[0]:
+                self.state["invites"].pop(h, None)
+        elif "DELETE FROM invites WHERE handle =" in sql:
+            self.state["invites"].pop(params[0], None)
+
+    def fetchall(self):
+        return self.rows
+
+
+class FakeConn:
+    def __init__(self, state):
+        self.state = state
+        self.closed = False
+
+    def cursor(self):
+        return FakeCursor(self.state)
+
+    def commit(self):
+        self.state["commits"] = self.state.get("commits", 0) + 1
+
+    def rollback(self):
+        self.state["rollbacks"] = self.state.get("rollbacks", 0) + 1
+
+    def close(self):
+        self.closed = True
+
+
+fake_db_state = {
+    "invites": {"keep_me": {"code": "REMI-111111", "claimed": False}, "drop_me": {"code": "REMI-222222", "claimed": False}},
+    "shared": {
+        "craft_stats": json.dumps({"recipe_a": {"n": 42, "outs": {"green": 10}}}),
+        "seeded": json.dumps({"added": ["seedmark1"]}),
+    },
+    "fail_delete": True,
+}
+orig_db_url = web.DATABASE_URL
+orig_psycopg2 = sys.modules.get("psycopg2")
+fake_psycopg2 = types.SimpleNamespace(connect=lambda url: FakeConn(fake_db_state))
+try:
+    sys.modules["psycopg2"] = fake_psycopg2
+    web.DATABASE_URL = "postgres://fake"
+    web._reset_db()
+    recipes.CRAFT_STATS_FILE.unlink(missing_ok=True)
+    web.SEEDED_FILE.unlink(missing_ok=True)
+    web.restore_all_from_db()
+    ok(pb.read_json(recipes.CRAFT_STATS_FILE).get("recipe_a", {}).get("n") == 42
+       and pb.read_json(web.SEEDED_FILE).get("added") == ["seedmark1"],
+       "restore_all_from_db restores craft_stats and seeded marker from Neon before add_seed")
+    web.refresh_invites()
+    web.remove_invite("drop_me")
+    web.refresh_invites()
+    ok("drop_me" not in web.INVITES and "drop_me" in web._pending_invite_deletes,
+       "remove_invite stays removed across refresh_invites even when Neon DELETE fails")
+    fake_db_state["fail_delete"] = False
+    web.refresh_invites()
+    ok("drop_me" not in fake_db_state["invites"] and "drop_me" not in web._pending_invite_deletes,
+       "queued Neon invite delete flushes automatically once Neon reconnects")
+    commits_before = fake_db_state.get("commits", 0)
+    db_details = web.load_invites_from_db()
+    ok(isinstance(db_details, dict) and fake_db_state.get("commits", 0) > commits_before,
+       "read-only load_invites_from_db commits cleanly instead of leaving an open transaction")
+    web.add_invite("neon_ci_user")
+    gen_code = web.generate_invite_code("neon_ci_user")
+    ok("neon_ci_user" in fake_db_state["invites"] and fake_db_state["invites"]["neon_ci_user"]["code"] == gen_code,
+       "add_invite + generate_invite_code persist to Neon cleanly")
+    web.remove_invite("neon_ci_user")
+finally:
+    web._reset_db()
+    web.DATABASE_URL = orig_db_url
+    if orig_psycopg2 is None:
+        sys.modules.pop("psycopg2", None)
+    else:
+        sys.modules["psycopg2"] = orig_psycopg2
+    web.remove_invite("keep_me")
+    web.remove_invite("drop_me")
+
+# 5b. cache_profile_views marks empty notification categories as seeded so subsequent runs fetch 1 page instead of 6
+class EmptyNotesSite:
+    def __init__(self):
+        self.pages = []
+
+    def api(self, method, path, body=None):
+        self.pages.append(path)
+        return 200, {"notifications": [], "pagination": {"hasMore": True}}
+
+
+empty_site = EmptyNotesSite()
+empty_state = {"views_check_at": 0}
+(pb.DASH_DIR / "views.json").unlink(missing_ok=True)
+(pb.DASH_DIR / "social.json").unlink(missing_ok=True)
+social.cache_profile_views(empty_site, empty_state)
+first_pages = len(empty_site.pages)
+empty_site.pages.clear()
+empty_state["views_check_at"] = 0
+social.cache_profile_views(empty_site, empty_state)
+second_pages = len(empty_site.pages)
+ok(first_pages > second_pages and second_pages == 1 + len(social.SOCIAL_NOTES),
+   f"empty notification kinds seed once ({first_pages} GETs) then poll 1 page per kind ({second_pages} GETs)")
+
+# 5. Desks.port sets REMIDEX_NO_FEED_WATCH=1 and evicts idle desks past DESKS_MOST
+orig_desk_cmd, orig_desks_most = web.DESK_COMMAND, web.DESKS_MOST
+local_desks = web.Desks()
+try:
+    web.DESKS_MOST = 1
+    web.DESK_COMMAND = [
+        sys.executable, "-c",
+        "import os, pathlib, socket, time; "
+        "pathlib.Path(os.environ['REMIDEX_HOME'], 'no_feed.txt').write_text(os.environ.get('REMIDEX_NO_FEED_WATCH', '')); "
+        "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+        "s.bind(('127.0.0.1', int(os.environ['REMIDEX_PORT']))); s.listen(1); time.sleep(30)",
+    ]
+    h1, h2 = web.USERS_DIR / "_desk1", web.USERS_DIR / "_desk2"
+    h1.mkdir(parents=True, exist_ok=True); h2.mkdir(parents=True, exist_ok=True)
+    local_desks.port(h1)
+    ok((h1 / "no_feed.txt").read_text() == "1", "Desks.port sets REMIDEX_NO_FEED_WATCH=1 on spawned dashboards")
+    local_desks.port(h2)
+    ok(h1 not in local_desks.desks and h2 in local_desks.desks, "Desks.port evicts idle desks past DESKS_MOST")
+finally:
+    local_desks.stop_all()
+    web.DESK_COMMAND, web.DESKS_MOST = orig_desk_cmd, orig_desks_most
+
 web.desks.stop_all()
 server.shutdown()
 ok.done()

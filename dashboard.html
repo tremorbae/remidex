@@ -975,7 +975,7 @@ let data = null, filter = "all", fetchedAt = 0;
 let shownFilter = null, logSig = "", bagSig = "", questSig = "", lcdSig = "";
 const $ = id => document.getElementById(id);
 const el = (tag, attrs = {}, ...kids) => { const n = document.createElement(tag); Object.assign(n, attrs); n.append(...kids); return n; };
-const now = () => data.now + (Date.now() / 1000 - fetchedAt);
+const now = () => data ? data.now + (Date.now() / 1000 - fetchedAt) : Date.now() / 1000;
 const pad = n => String(n).padStart(2, "0");
 const store = {  // per-browser conveniences (open tabs and the like); fine if it's unavailable
   get(k, fallback) { try { const v = localStorage.getItem(k); return v === null ? fallback : JSON.parse(v); } catch { return fallback; } },
@@ -1134,7 +1134,7 @@ function render(full = true) {
     b.classList.toggle("on", auto); b.querySelector("span").textContent = auto ? "AUTO" : "MANUAL";
     b.closest(".key")?.classList.toggle("manual", !auto);
     b.closest(".stat")?.classList.toggle("manual", !auto);
-    if (!b.disabled) b.title = (auto ? b.dataset.on : b.dataset.off) || (auto ? "Automatic: the bot does this for you. Click to switch to manual." : "Manual: the bot leaves this to you. Click to let the bot do it.");
+    if (!b.disabled && !(b.dataset.errUntil && +b.dataset.errUntil > Date.now())) b.title = (auto ? b.dataset.on : b.dataset.off) || (auto ? "Automatic: the bot does this for you. Click to switch to manual." : "Manual: the bot leaves this to you. Click to let the bot do it.");
   }
 
   const g = data.game;
@@ -1254,9 +1254,14 @@ function renderTrophies() {
     el("div", {className: "tsm-bottom-cap", ariaHidden: "true"}));
 }
 $("trophyMore").onclick = () => { trophiesOpen = !trophiesOpen; renderTrophies(); };
+let trophiesSeq = 0;
 async function loadTrophies(fresh = false) {
-  try { const r = await fetch(fresh ? "/api/trophies?fresh=1" : "/api/trophies", {cache: "no-store"}); if (r.ok) trophies = await r.json(); } catch {}
-  renderTrophies();
+  const seq = ++trophiesSeq;
+  try {
+    const r = await fetch(fresh ? "/api/trophies?fresh=1" : "/api/trophies", {cache: "no-store"});
+    if (r.ok) { const d = await r.json(); if (seq === trophiesSeq) trophies = d; }
+  } catch {}
+  if (seq === trophiesSeq) renderTrophies();
 }
 /* The SAVE TO REMILIANET and CANCEL buttons of a profile part's editor (part: "trophies" or "achievements"): saving hands
    change() to the bot, and both close the editor (close). msg says if the save didn't go through. */
@@ -1267,7 +1272,7 @@ function editorActions(msg, part, change, close) {
     save.disabled = true; showNote(msg, SAVING);
     try {
       await post("/api/profile", change());
-      editAsked = Date.now() / 1000 - 2; editFor = part; partNotes[part] = SAVING; close();
+      editAsked = now() - 5; editFor = part; partNotes[part] = SAVING; close();
     } catch (err) { save.disabled = false; showNote(msg, ["bad", `Couldn't save that (${err.message}).`]); }
   };
   return el("div", {className: "actions"}, save, cancel);
@@ -1381,7 +1386,8 @@ function achievementEditor() {
 }
 $("achEdit").onclick = () => { if (!data.achievements) return; partNotes.achievements = null; achEditing = true; achievementEditor(); };
 function drawAchievement(id) {  // like the site's achievement view: its picture, what it's for, and how rare it is
-  const ach = data.achievements || {mine: [], locked: []}, own = ach.mine.find(a => a.id === id), a = own || ach.locked.find(x => x.id === id), body = $("modalBody");
+  const ach = data?.achievements || {mine: [], locked: []}, own = ach.mine.find(a => a.id === id), a = own || ach.locked.find(x => x.id === id), body = $("modalBody");
+  if (!a) { closeItem(); return; }
   body.replaceChildren();
   winTitle("Achievement", a.title);
   const facts = el("ul", {className: "facts-list"});
@@ -1411,7 +1417,7 @@ const BAG_SORTS = {  // [order, which group an item is in, that group's heading]
 let invSort = store.get("inv:sort", "category"), invOwned = store.get("inv:owned", false);  // invOwned: show only what you own
 const BAG_PITCH = 55;  // a tile and the gap after it
 let bagWidth = 0;
-new ResizeObserver(() => { if (Math.abs($("bag").clientWidth - 4 - bagWidth) > 20 && data?.game) { bagSig = ""; renderBag(data.game); } }).observe($("bag"));
+new ResizeObserver(() => { const w = $("bag").clientWidth; if (w > 0 && Math.abs(w - 4 - bagWidth) > 20 && data?.game) { bagSig = ""; renderBag(data.game); } }).observe($("bag"));
 if (!(invSort in BAG_SORTS)) invSort = "category";
 const NOT_IN_BAG = new Set(["graphite_slate_shelf"]);  // left out of the inventory view (everything else, search included, still knows it)
 function renderBag(g) {
@@ -1423,7 +1429,7 @@ function renderBag(g) {
   const [order, groupOf, heading] = BAG_SORTS[invSort], groups = new Map();
   for (const i of [...items].sort(order)) groups.set(groupOf(i), [...groups.get(groupOf(i)) || [], i]);
   // Each group in a box of its own, in rows: a group goes in the first row with room for it, so small ones fill the gaps.
-  const width = $("bag").clientWidth - 4 || 1200, rows = [];
+  const bw = $("bag").clientWidth - 4, width = bw > 0 ? bw : 1200, rows = [];
   for (const [group, list] of groups) {
     const shown = invOwned ? list.filter(i => i.count > 0) : list, [name, cls] = heading(group);
     if (!shown.length) continue;
@@ -1492,7 +1498,7 @@ const NOTIFY_MAX = 60;
 const CRAFT_NEWS = [  // log lines that make a notification: [pattern, its title and line, the item it's about]
   [/^BeetleCraft: verified a recipe: ((.+) -> (.+))\.$/, m => ["Verified recipe", m[1].replace(" -> ", " → ")], m => m[3].split(" or ")[0]],
   [/^BeetleCraft: (.+?): NOTHING HAPPENED/, m => ["Recipe removed", `${m[1]}: the game says it doesn't exist`], m => m[1].replace(/^(Assemble|Smash) /, "").split(" + ")[0]],
-  [/^BeetleCraft: (Assemble|Smash) (.+?) -> (.+?)(?: \(|\.)/, m => [`${m[1] === "Smash" ? "Smashed" : "Assembled"} ${m[3]}`, `from ${m[2]}`], m => m[3]],
+  [/^BeetleCraft: (Assemble|Smash) (.+?) -> (.+?)(?: \([^)]*\))?\.(?: The hammer shattered!)?$/, m => [`${m[1] === "Smash" ? "Smashed" : "Assembled"} ${m[3]}`, `from ${m[2]}`], m => m[3]],
   [/^BeetleCraft: Smash (.+?): smash failed(?: \(sacrificing an? (.+?);)?/, m => ["Smash failed", `${m[1]} · a ${m[2] || "Green Beetle"} lost`], m => m[1].split(" + ")[0]],
 ];
 const SHATTERED = /(\w+ Hammer) at \d+% break chance\)\.? The hammer shattered!/;
@@ -1538,9 +1544,16 @@ function renderNotif() {
       return row;
     }) : [el("div", {className: "nothing", textContent: notesCleared ? "All cleared." : "No crafts yet."})]));
 }
-let me = null, meSig = "", meSearch = null;  // your profile, live from RemiliaNET (see /api/me)
+let me = null, meSig = "", meSearch = null, meSeq = 0;  // your profile, live from RemiliaNET (see /api/me)
 async function loadMe(fresh = false) {
-  try { me = await (await fetch(fresh ? "/api/me?fresh=1" : "/api/me", {cache: "no-store"})).json(); } catch { return; }
+  const seq = ++meSeq;
+  try {
+    const r = await fetch(fresh ? "/api/me?fresh=1" : "/api/me", {cache: "no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    if (seq !== meSeq) return;
+    me = d;
+  } catch { return; }
   if (me.pfp && $("pfp").getAttribute("src") !== me.pfp) $("pfp").src = me.pfp;  // your card's picture too, as it is on the site now
   if (me.name) $("name").textContent = me.name;
   if (editing && meSearch) meSearch();
@@ -1653,7 +1666,7 @@ function profileEditor() {
     save.disabled = true; msg.className = "pd-msg wait"; msg.textContent = "Saving to RemiliaNET…";
     try {
       await post("/api/profile", {displayName: name.value, bio: bio.value, friendsDisplayed: picked});
-      editAsked = Date.now() / 1000 - 2; editFor = "profile"; editing = false; editNote = ["wait", "Saving to RemiliaNET… the bot makes the change, usually within 20 seconds."]; meSig = ""; renderProfile();
+      editAsked = now() - 5; editFor = "profile"; editing = false; editNote = ["wait", "Saving to RemiliaNET… the bot makes the change, usually within 20 seconds."]; meSig = ""; renderProfile();
     } catch (err) { save.disabled = false; msg.className = "pd-msg bad"; msg.textContent = `Couldn't save that (${err.message}). Check the name isn't empty.`; }
   };
   box.replaceChildren(el("div", {className: "pd-name", textContent: "Edit your profile"}),
@@ -1703,8 +1716,8 @@ function noteRow(n) {  // someone poked you, sent you a friend request or accept
 function renderLog() {
   const views = data.viewers || [], notes = data.social || [], last = data.log[data.log.length - 1] || {};
   const sig = [filter, data.log.length, last.ts, last.text, data.log.reduce((n, l) => n + (l.pic ? 1 : 0) + (l.say ? l.say.join("").length : 0), 0),
-    (data.older_cheeseman || []).length, views.length, views.slice(0, 10).map(v => `${v.id}${v.count}${v.pic}`).join(),
-    notes.length, notes.slice(0, 10).map(n => `${n.id}${n.count}${n.pic}${n.state}`).join()].join("|");
+    (data.older_cheeseman || []).length, views.length, views.map(v => `${v.id}${v.count}${v.pic}`).join(),
+    notes.length, notes.map(n => `${n.id}${n.count}${n.pic}${n.state}`).join()].join("|");
   if (sig === logSig) return;
   logSig = sig;
   const rows = [], icons = !UNMARKED.has(filter);
@@ -2139,12 +2152,13 @@ function openStepMenu(b, s, page = "main") {  // page: "main", or the beetles or
   stepMenu.style.left = `${Math.max(8, Math.min(at.right - w, innerWidth - w - 8))}px`;
   stepMenu.style.top = `${innerHeight - at.bottom - 8 >= h ? at.bottom + 4 : Math.max(8, at.top - h - 4)}px`;
 }
-addEventListener("wheel", e => { if (!stepMenu.contains(e.target)) closeStepMenu(); }, {passive: true});  // (it stays put: scrolling leaves it behind)
+addEventListener("scroll", e => { if (!stepMenu.hidden && (!stepMenuFor?.isConnected || !stepMenu.contains(e.target))) closeStepMenu(); }, true);
 addEventListener("resize", closeStepMenu);
 
 /* Craft console: for the Auto make or quest, the crafts done, the one it does now and the rest of the plan */
 let conSig = "";
 function renderConsole(g) {
+  if (!stepMenu.hidden && !stepMenuFor?.isConnected) closeStepMenu();
   const c = data.console, sig = JSON.stringify([c, g.wait, data.settings.steps, !!namePattern, !!book, data.log?.length]);
   if (sig === conSig) return;
   conSig = sig;
@@ -2242,6 +2256,7 @@ function renderHammers(g) {  // all five, in the order the bot uses them (the on
 const closeHammers = () => $("hammerDialog").classList.remove("open");
 const HAMMER_WEAR = 5;  // each smash raises a hammer's break chance this much (after the daily reset: one smash at 0%, then back where it was)
 function hammerDialog({quest = null, after = null} = {}) {
+  if (!data) return;
   const rack = data.game?.rack || [], body = $("hammerBody"); body.replaceChildren();
   const owned = rack.filter(h => h.owned && h.smash !== false), worn = owned.length && !owned.some(h => h.wear < h.limit);
   body.append(el("p", {textContent: quest && worn
@@ -2306,8 +2321,8 @@ function hammerDialog({quest = null, after = null} = {}) {
   $("hammerDialog").classList.add("open");
   body.scrollTop = 0;
 }
-$("limitChange").onclick = e => { e.stopPropagation(); hammerDialog(); };
-$("keyRecipe").onclick = e => { e.stopPropagation(); openItem("beetleboy_key"); };
+$("limitChange").onclick = e => { e.stopPropagation(); if (data) hammerDialog(); };
+$("keyRecipe").onclick = e => { e.stopPropagation(); if (data) openItem("beetleboy_key"); };
 $("hammerClose").onclick = closeHammers;
 
 /* Quests: pick a category (or all), compact cards */
@@ -2376,12 +2391,15 @@ document.addEventListener("click", async e => {
   const b = e.target.closest(".auto");
   if (b) {
     e.stopPropagation();
+    if (!data?.settings) return;
     const action = b.dataset.action, auto = !switches(data.settings)[action];
-    setSwitch(action, auto); b.disabled = true; render(false);
+    setSwitch(action, auto); b.disabled = true; delete b.dataset.errUntil; render(false);
     try {
       data.settings = (await post("/api/switch", {action, auto})).settings;
     } catch (err) {
-      setSwitch(action, !auto); b.title = `Couldn't save that (${err.message}). Try again.`;
+      setSwitch(action, !auto);
+      b.dataset.errUntil = String(Date.now() + 5000);
+      b.title = `Couldn't save that (${err.message}). Try again.`;
     }
     b.disabled = false; render(false);
     return;
@@ -2389,6 +2407,7 @@ document.addEventListener("click", async e => {
   const tri = e.target.closest(".tri button");
   if (tri) {  // Crafting Beetles: Green, Auto or Purple
     e.stopPropagation();
+    if (!data?.settings) return;
     const beetle = tri.dataset.beetle, was = data.settings.sacrifice || "auto";
     if (beetle === was) return;
     data.settings.sacrifice = beetle; render(false);
@@ -2402,6 +2421,7 @@ document.addEventListener("click", async e => {
   }
   const k = e.target.closest(".key.manual.ready");
   if (k && !k.classList.contains("claiming")) {  // a claim left to you: the bot does it now (one hunt per click)
+    if (!data) return;
     const action = k.querySelector(".auto")?.dataset.action;
     if (!action) return;
     data.claims = {...data.claims, [action]: {waiting: true}}; render(false);
@@ -2417,7 +2437,8 @@ document.addEventListener("click", async e => {
 /* Item pop-up, recipes and Auto make */
 let book = null, currentItem = null;
 let bookRemoved;  // how many recipes the game has rejected: when that changes, the book is loaded again without them
-const loadBook = () => fetch("/recipes.json").then(r => r.json()).then(b => { book = b; lcdSig = ""; if (data) render(); }).catch(() => {});
+const loadBook = () => fetch("/recipes.json").then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+  .then(b => { book = b; lcdSig = ""; if (data) render(); }).catch(() => {});
 loadBook();
 const TIER_NAMES = {1: "Junk", 2: "Tin", 3: "Bronze", 4: "Mithril", 5: "Adamantine", 6: "Diamond", 7: "Trophy"};
 // "Mithril beetle", or just "Junk" and "Trinket" where the tier and the kind are the same thing
@@ -2510,7 +2531,9 @@ function recipeRow(r, me, make = null) {  // make: "make" (Auto make me by this 
   return row;
 }
 function drawItem(key) {
-  const i = itemsByKey()[key], body = $("modalBody"); body.replaceChildren();
+  const i = itemsByKey()[key], body = $("modalBody");
+  if (!i) { closeItem(); return; }
+  body.replaceChildren();
   winTitle("Item", i.name);
   const big = tile(i); big.removeAttribute("data-key");
   if (i.card) { big.classList.add("cardlink"); big.title = "View card"; big.onclick = () => openCard(key); }
@@ -2605,7 +2628,9 @@ function goalControl(q) {
   return el("div", {}, button, note);
 }
 function drawQuest(id) {
-  const q = (data.quests || []).find(x => x.id === id), byKey = itemsByKey(), body = $("modalBody"); body.replaceChildren();
+  const q = (data?.quests || []).find(x => x.id === id), byKey = itemsByKey(), body = $("modalBody");
+  if (!q) { closeItem(); return; }
+  body.replaceChildren();
   winTitle("Quest", q.title);
   const icon = byKey[q.icon] ? tile({...byKey[q.icon], count: null}) : el("div", {className: "ch", textContent: q.icon, style: "width:104px;height:104px;font-size:48px"});
   icon.removeAttribute?.("data-key");
@@ -2683,7 +2708,9 @@ function drawGroup(gid) {  // everything that counts as "any ..." in a recipe, e
   }
 }
 function drawCard(key) {  // the item's BeetleBoy card: its character on its scene
-  const i = itemsByKey()[key], body = $("modalBody"); body.replaceChildren();
+  const i = itemsByKey()[key], body = $("modalBody");
+  if (!i) { closeItem(); return; }
+  body.replaceChildren();
   winTitle("Card", i.name);
   const scene = el("img", {className: "scene", src: `/card/${key}/bg`, alt: ""}), girl = el("img", {className: "girl", src: `/card/${key}/char`, alt: i.girl || i.name});
   scene.onerror = () => scene.remove();
@@ -2863,7 +2890,7 @@ for (const b of document.querySelectorAll(".fold")) {
 }
 document.addEventListener("click", e => {
   if (!e.target.closest(".stepmenu")) closeStepMenu();
-  if (suppressClick || e.target.closest("#hammerDialog, #tipDialog, #toast")) return;
+  if (suppressClick || e.target.closest("#hammerDialog, #tipDialog, #toast, #inviteDialog")) return;
   if (!e.target.closest(".search")) closeSearch();
   if (!e.target.closest("#notif")) toggleNotes(false);
   if (!e.target.closest("#themeBtn")) toggleThemes(false);
@@ -2886,11 +2913,13 @@ document.addEventListener("keydown", e => {
   if ($("notes").classList.contains("open")) { toggleNotes(false); return; }
   if ($("pdrop").classList.contains("open")) { toggleProfile(false); return; }
   if ($("tipDialog").classList.contains("open")) closeTip();
+  else if ($("inviteDialog").classList.contains("open")) $("inviteDialog").classList.remove("open");
   else if ($("hammerDialog").classList.contains("open")) closeHammers();
   else if (winState !== "closed") closeItem();
   else if ($("craft").classList.contains("full")) setCraftFull(false);
 });
 $("hammerDialog").addEventListener("click", e => { if (e.target.id === "hammerDialog") closeHammers(); });
+$("inviteDialog").addEventListener("click", e => { if (e.target.id === "inviteDialog") $("inviteDialog").classList.remove("open"); });
 
 /* RemiliaNET's global chat and its activity, as on the site: read while this page is open and the tab is showing (the
    chat by the bot, which has your sign-in; the activity by the feed watcher) */
@@ -2957,7 +2986,7 @@ function withMine(m) {  // the message's reactions, with yours that are on their
   for (const emoji of REACTIONS) {
     const key = `${m.id} ${emoji}`, want = reacting.get(key), r = shown.find(x => x.emoji === emoji);
     if (!want) continue;
-    if ((r?.mine ?? false) === want.on || (want.until && Date.now() > want.until)) { reacting.delete(key); continue; }  // the chat has it now
+    if ((r?.mine ?? false) === want.on || (want.until ? Date.now() > want.until : Date.now() - (want.at || 0) > 60000)) { reacting.delete(key); continue; }  // the chat has it now
     const you = {name: me?.name || data?.handle || "You", pic: $("pfp").getAttribute("src"), mine: true};
     if (!want.on) { r.n -= 1; r.mine = false; r.who = r.who.filter(p => !p.mine); }
     else if (r) { r.n += 1; r.mine = true; r.who = [...r.who, you]; }
@@ -2967,7 +2996,7 @@ function withMine(m) {  // the message's reactions, with yours that are on their
 }
 async function react(m, emoji) {  // as on the site: adds it, or takes it back if it's yours
   const on = !withMine(m).some(r => r.emoji === emoji && r.mine);
-  reacting.set(`${m.id} ${emoji}`, {on, until: 0});
+  reacting.set(`${m.id} ${emoji}`, {on, until: 0, at: Date.now()});
   rSig = ""; loadRemilia();
   try {
     const {id} = await post("/api/chat/react", {message_id: m.id, emoji});
@@ -3009,7 +3038,8 @@ function renderRemilia(d) {
       ...(!d.messages.length ? note("The global chat shows up here a few seconds after this page opens: the bot reads it with your sign-in.")
         : d.stale ? note(`As of ${d.at ? when(d.at) : "earlier"}. The bot reads the chat every few seconds while this page is open and it's signed in.`) : [])]);
   } else {
-    placeRows(box, [...(d.events || []).map(e => { const key = JSON.stringify(e); return [key, key, () => siteRow(e)]; }),
+    const seenAct = new Map();
+    placeRows(box, [...(d.events || []).map(e => { const s = JSON.stringify(e), n = (seenAct.get(s) || 0) + 1; seenAct.set(s, n); return [`${s}#${n}`, s, () => siteRow(e)]; }),
       ...(!d.events?.length ? note("RemiliaNET's activity shows up here as it happens.") : [])]);
   }
   stickDown();
@@ -3122,7 +3152,7 @@ function lookForMention() {
   mentionTimer = setTimeout(async () => {  // once typing pauses, as on the site
     try {
       const people = await (await fetch(`/api/mention?q=${encodeURIComponent(m.typed)}`, {cache: "no-store"})).json();
-      if (mentionTyped()?.typed === m.typed) showMentions(people);
+      if (document.activeElement === $("ctext") && mentionTyped()?.typed === m.typed) showMentions(people);
     } catch { showMentions([]); }
   }, 150);
 }
@@ -3156,12 +3186,15 @@ $("cfile").onclick = () => $("cpick").click();
 $("cpick").onchange = () => { attach([...$("cpick").files]); $("cpick").value = ""; };
 $("csend").onclick = sendChat;
 drawExtra();
+let remiliaSeq = 0;
 async function loadRemilia() {
   if (document.visibilityState !== "visible") return;
-  const tab = rtab;
+  const tab = rtab, seq = ++remiliaSeq;
   try {
-    const d = await (await fetch(tab === "chat" ? "/api/chat" : "/api/remilia-activity", {cache: "no-store"})).json();
-    if (tab === rtab) renderRemilia(d);
+    const r = await fetch(tab === "chat" ? "/api/chat" : "/api/remilia-activity", {cache: "no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    if (tab === rtab && seq === remiliaSeq) renderRemilia(d);
   } catch {}
 }
 $("rtabs").append(...RTABS.map(([k, zh, en]) => {
@@ -3178,22 +3211,26 @@ $("tabs").append(...TABS.map(([k, , en]) => {
   return t;
 }));
 
+let refreshSeq = 0;
 async function refresh() {
+  const seq = ++refreshSeq;
   try {
     const r = await fetch("/api/status", {cache: "no-store"});
     if (r.status === 401) { location.replace("/"); return; }  // (the website: signed out of RemiDex meanwhile, in another tab say)
     const answer = r.ok ? await r.json() : null;  // (anything else, like the host's error page while RemiDex restarts, is no answer)
     if (!answer || typeof answer !== "object") throw new Error(`HTTP ${r.status}`);
+    if (seq !== refreshSeq) return;
     data = answer; fetchedAt = Date.now() / 1000;
   } catch (e) {
+    if (seq !== refreshSeq) return;
     $("dot").className = "status bad"; $("handle").textContent = "dashboard offline";
     return;
   }
-  if (bookRemoved !== undefined && data.recipes_removed !== bookRemoved) loadBook();
+  if (!book || (bookRemoved !== undefined && data.recipes_removed !== bookRemoved)) loadBook();
   bookRemoved = data.recipes_removed;
   try { render(); } catch (e) { console.error("RemiDex: couldn't draw the page", e); }  // (a mistake in the page isn't the dashboard being offline)
 }
-refresh(); setInterval(() => render(false), 1000);
+refresh(); setInterval(() => { try { render(false); } catch {} }, 1000);
 // Live: the server says "changed" the moment anything shown here changes, and the page updates straight away. The timer is
 // only a safety net (and what keeps it going if the live connection drops).
 let live = false, lastRefresh = 0, refreshTimer = null;
@@ -3207,10 +3244,7 @@ function listen() {
   stream.onmessage = () => { live = true; refreshSoon(); };
   stream.onopen = () => {
     live = true;
-    // Back after a while without it: RemiDex restarted meanwhile (an update, say), or this computer slept. The page as it
-    // is now, with any pictures that couldn't load meanwhile; but never while you're typing something.
-    const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement && document.activeElement.tagName) && document.activeElement.value;
-    if (lostAt && Date.now() - lostAt > 8000 && !typing) location.reload();
+    if (lostAt && Date.now() - lostAt > 8000) { refresh(); loadMe(); loadTrophies(); }
     lostAt = 0;
   };
   stream.onerror = () => {
@@ -3223,31 +3257,26 @@ function listen() {
   };
 }
 if ("EventSource" in window) listen();
-setInterval(() => { if (!live || Date.now() - lastRefresh > 30000) { lastRefresh = Date.now(); refresh(); } }, 5000);
-// While this page is open in the browser (foreground, background or minimized), send a heartbeat
-// so the bot stays active and runs as much as you choose. When the tab or browser is closed completely,
-// it notifies the server immediately and stops all rounds.
+setInterval(() => { if (!live || (document.visibilityState === "visible" && Date.now() - lastRefresh > 30000)) { lastRefresh = Date.now(); refresh(); } }, 5000);
+const tabId = (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now());
 const looking = () => {
-  fetch("/api/looking", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"}).catch(() => {});
+  fetch("/api/looking", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({tab: tabId})}).catch(() => {});
 };
 looking(); setInterval(looking, 8000);
 window.addEventListener("pagehide", () => {
   try {
-    navigator.sendBeacon("/api/leaving", new Blob(["{}"], {type: "application/json"}));
+    navigator.sendBeacon("/api/leaving", new Blob([JSON.stringify({tab: tabId})], {type: "application/json"}));
   } catch (e) {}
 });
-window.addEventListener("beforeunload", () => {
-  try {
-    navigator.sendBeacon("/api/leaving", new Blob(["{}"], {type: "application/json"}));
-  } catch (e) {}
-});
-loadTrophies(); setInterval(loadTrophies, 30000);  // your trophy case, as it is on RemiliaNET
-loadMe(); setInterval(loadMe, 60000);  // your card's picture and name, as they are on RemiliaNET
+loadTrophies(); setInterval(() => { if (document.visibilityState === "visible") loadTrophies(); }, 30000);  // your trophy case, as it is on RemiliaNET
+loadMe(); setInterval(() => { if (document.visibilityState === "visible") loadMe(); }, 60000);  // your card's picture and name, as they are on RemiliaNET
 
 // Admin invite management
 let adminData = null;
 let adminTimer = null;
+let adminDisabled = false;
 async function checkAdmin() {
+  if (adminDisabled) return;
   try {
     const r = await fetch("/api/invites", {cache: "no-store"});
     if (r.ok) {
@@ -3256,9 +3285,9 @@ async function checkAdmin() {
       renderInvites();
     } else {
       $("adminBtn").hidden = true;
-      if (r.status === 403 && adminTimer) {
-        clearInterval(adminTimer);
-        adminTimer = null;
+      if (r.status === 403 || r.status === 404) {
+        adminDisabled = true;
+        if (adminTimer) { clearInterval(adminTimer); adminTimer = null; }
       }
     }
   } catch {}
@@ -3328,7 +3357,7 @@ function renderInvites() {
       const genBtn = document.createElement("button");
       genBtn.type = "button";
       genBtn.className = "wbtn";
-      genBtn.style = "padding:2px 8px;font-size:11px;cursor:pointer;color:var(--btn-text);background:var(--btn);border:none;border-radius:4px";
+      genBtn.style = "padding:2px 8px;font-size:11px;cursor:pointer;color:#fff;background:var(--accent);border:none;border-radius:4px";
       genBtn.textContent = "Generate Code";
       genBtn.onclick = async () => {
         genBtn.disabled = true;
@@ -3349,14 +3378,16 @@ function renderInvites() {
             renderInvites();
             $("inviteMsg").textContent = `Generated code for ~${handle}: ${d.code}`;
             $("inviteMsg").className = "pd-msg ok";
-          } else {
-            $("inviteMsg").textContent = d.error || "Failed to generate code";
-            $("inviteMsg").className = "pd-msg bad";
+            return;
           }
+          $("inviteMsg").textContent = d.error || "Failed to generate code";
+          $("inviteMsg").className = "pd-msg bad";
         } catch (e) {
           $("inviteMsg").textContent = e.message;
           $("inviteMsg").className = "pd-msg bad";
         }
+        genBtn.disabled = false;
+        genBtn.textContent = "Generate Code";
       };
       left.appendChild(genBtn);
     }
@@ -3374,15 +3405,16 @@ function renderInvites() {
         if (res.ok) {
           adminData.invites = adminData.invites.filter(h => (typeof h === "string" ? h : h.handle) !== handle);
           renderInvites();
-        } else {
-          const err = await res.json().catch(() => ({}));
-          $("inviteMsg").textContent = err.error || "Failed to remove";
-          $("inviteMsg").className = "pd-msg bad";
+          return;
         }
+        const err = await res.json().catch(() => ({}));
+        $("inviteMsg").textContent = err.error || "Failed to remove";
+        $("inviteMsg").className = "pd-msg bad";
       } catch (e) {
         $("inviteMsg").textContent = e.message;
         $("inviteMsg").className = "pd-msg bad";
       }
+      delBtn.disabled = false;
     };
 
     row.appendChild(left);
@@ -3433,7 +3465,7 @@ $("inviteAddBtn").onclick = addInvite;
 $("inviteInput").onkeydown = e => { if (e.key === "Enter") addInvite(); };
 
 checkAdmin();
-adminTimer = setInterval(checkAdmin, 30000);
+adminTimer = setInterval(() => { if (document.visibilityState === "visible" && $("inviteDialog").classList.contains("open")) checkAdmin(); }, 30000);
 </script>
 </body>
 </html>

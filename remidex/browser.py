@@ -95,6 +95,18 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_SAFE_SITE_HOST = urllib.parse.urlparse(SITE).netloc.lower()
+
+
+def _is_oidc_url(url):
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    expected_scheme = urllib.parse.urlparse(SITE).scheme.lower()
+    return parsed.scheme.lower() in (expected_scheme, "https") and (
+        host == _SAFE_SITE_HOST.split(":")[0] or host == "remilia.net" or host.endswith(".remilia.net")
+    )
+
+
 class Site:
     """An HTTP client session with remilia.net, with persistent cookies and sign-in."""
 
@@ -310,18 +322,23 @@ class Site:
         return None
 
     def download(self, path):
-        """Downloads a file from the site with session cookies."""
+        """Downloads a file from the site (attaching credentials only for SITE's own origin)."""
         url = SITE + path if path.startswith("/") else path
         headers = {"User-Agent": USER_AGENT}
-        cookie_hdr = self._cookie_header()
-        if cookie_hdr:
-            headers["Cookie"] = cookie_hdr
-        if "authToken" in self.cookies:
-            headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
+        parsed = urllib.parse.urlparse(url)
+        same_origin = (parsed.scheme.lower(), parsed.netloc.lower()) == (
+            urllib.parse.urlparse(SITE).scheme.lower(), _SAFE_SITE_HOST
+        )
+        if same_origin:
+            cookie_hdr = self._cookie_header()
+            if cookie_hdr:
+                headers["Cookie"] = cookie_hdr
+            if "authToken" in self.cookies:
+                headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read() if resp.status == 200 else None
+                return resp.read(10 * 1024 * 1024) if resp.status == 200 else None
         except OSError:
             return None
 
@@ -424,12 +441,12 @@ class Site:
         req = urllib.request.Request(otp_action, data=post_data, headers=headers, method="POST")
         opener = urllib.request.build_opener(NoRedirectHandler)
         try:
-            resp = opener.open(req, timeout=30)
-            self._update_cookies(resp.headers)
-            status_code = resp.status
-            location = resp.headers.get("Location")
-            page_html = resp.read().decode("utf-8", "replace")
-            page_url = resp.geturl()
+            with opener.open(req, timeout=30) as resp:
+                self._update_cookies(resp.headers)
+                status_code = resp.status
+                location = resp.headers.get("Location")
+                page_html = resp.read().decode("utf-8", "replace")
+                page_url = resp.geturl()
         except urllib.error.HTTPError as e:
             self._update_cookies(e.headers)
             status_code = e.code
@@ -443,6 +460,8 @@ class Site:
         redirect_hops = 0
         while (location or status_code in (301, 302, 303, 307, 308)) and redirect_hops < 5:
             dest_url = urllib.parse.urljoin(page_url, location) if location else page_url
+            if not _is_oidc_url(dest_url):
+                return "RemiliaNET redirected outside its sign-in origin"
             parsed = urllib.parse.urlparse(dest_url)
             auth_code = urllib.parse.parse_qs(parsed.query).get("code", [None])[0]
             if auth_code and verifier:
@@ -462,12 +481,12 @@ class Site:
                 if cookie_hdr:
                     get_headers["Cookie"] = cookie_hdr
                 get_req = urllib.request.Request(dest_url, headers=get_headers, method="GET")
-                resp = opener.open(get_req, timeout=30)
-                self._update_cookies(resp.headers)
-                status_code = resp.status
-                location = resp.headers.get("Location")
-                page_html = resp.read().decode("utf-8", "replace")
-                page_url = resp.geturl()
+                with opener.open(get_req, timeout=30) as resp:
+                    self._update_cookies(resp.headers)
+                    status_code = resp.status
+                    location = resp.headers.get("Location")
+                    page_html = resp.read().decode("utf-8", "replace")
+                    page_url = resp.geturl()
             except urllib.error.HTTPError as e:
                 self._update_cookies(e.headers)
                 status_code = e.code
@@ -551,12 +570,12 @@ class Site:
         req = urllib.request.Request(action_url, data=post_data, headers=headers, method="POST")
         opener = urllib.request.build_opener(NoRedirectHandler)
         try:
-            resp = opener.open(req, timeout=30)
-            self._update_cookies(resp.headers)
-            status_code = resp.status
-            location = resp.headers.get("Location")
-            resp_html = resp.read().decode("utf-8", "replace")
-            resp_url = resp.geturl()
+            with opener.open(req, timeout=30) as resp:
+                self._update_cookies(resp.headers)
+                status_code = resp.status
+                location = resp.headers.get("Location")
+                resp_html = resp.read().decode("utf-8", "replace")
+                resp_url = resp.geturl()
         except urllib.error.HTTPError as e:
             self._update_cookies(e.headers)
             status_code = e.code
@@ -569,6 +588,8 @@ class Site:
         redirect_hops = 0
         while (location or status_code in (301, 302, 303, 307, 308)) and redirect_hops < 5:
             dest_url = urllib.parse.urljoin(resp_url, location) if location else resp_url
+            if not _is_oidc_url(dest_url):
+                return "RemiliaNET redirected outside its sign-in origin"
             parsed = urllib.parse.urlparse(dest_url)
             auth_code = urllib.parse.parse_qs(parsed.query).get("code", [None])[0]
             if auth_code and verifier:
@@ -586,12 +607,12 @@ class Site:
                 if cookie_hdr:
                     get_headers["Cookie"] = cookie_hdr
                 get_req = urllib.request.Request(dest_url, headers=get_headers, method="GET")
-                resp = opener.open(get_req, timeout=30)
-                self._update_cookies(resp.headers)
-                status_code = resp.status
-                location = resp.headers.get("Location")
-                resp_html = resp.read().decode("utf-8", "replace")
-                resp_url = resp.geturl()
+                with opener.open(get_req, timeout=30) as resp:
+                    self._update_cookies(resp.headers)
+                    status_code = resp.status
+                    location = resp.headers.get("Location")
+                    resp_html = resp.read().decode("utf-8", "replace")
+                    resp_url = resp.geturl()
             except urllib.error.HTTPError as e:
                 self._update_cookies(e.headers)
                 status_code = e.code
@@ -675,14 +696,17 @@ class Site:
             # Extract loginAction from Keycloakify kcContext or fallback form
             action_match = re.search(r'["\']loginAction["\']\s*:\s*["\']([^"\']+)["\']', html_text)
             if action_match:
-                action = action_match.group(1).replace(r"\/", "/")
+                action = html.unescape(action_match.group(1).replace(r"\/", "/"))
             else:
                 parser = FormParser()
                 parser.feed(html_text)
-                action = parser.action
+                action = html.unescape(parser.action) if parser.action else None
 
             if not action:
                 return "RemiliaNET's sign-in form didn't open. Try again in a minute"
+            action = urllib.parse.urljoin(final_url, action)
+            if not _is_oidc_url(action):
+                return "RemiliaNET's sign-in form pointed outside its sign-in origin"
 
             post_data = urllib.parse.urlencode({
                 "username": email,
@@ -704,12 +728,12 @@ class Site:
             opener = urllib.request.build_opener(NoRedirectHandler)
 
             try:
-                resp2 = opener.open(post_req, timeout=30)
-                self._update_cookies(resp2.headers)
-                page2_url = resp2.geturl()
-                page2_html = resp2.read().decode("utf-8", "replace")
-                status2 = resp2.status
-                loc2 = resp2.headers.get("Location")
+                with opener.open(post_req, timeout=30) as resp2:
+                    self._update_cookies(resp2.headers)
+                    page2_url = resp2.geturl()
+                    page2_html = resp2.read().decode("utf-8", "replace")
+                    status2 = resp2.status
+                    loc2 = resp2.headers.get("Location")
             except urllib.error.HTTPError as e2:
                 self._update_cookies(e2.headers)
                 page2_url = e2.geturl()
@@ -721,6 +745,8 @@ class Site:
             hops2 = 0
             while (loc2 or status2 in (301, 302, 303, 307, 308)) and hops2 < 5:
                 dest_url2 = urllib.parse.urljoin(page2_url, loc2) if loc2 else page2_url
+                if not _is_oidc_url(dest_url2):
+                    return "RemiliaNET redirected outside its sign-in origin"
                 parsed2 = urllib.parse.urlparse(dest_url2)
                 auth_code = urllib.parse.parse_qs(parsed2.query).get("code", [None])[0]
                 if auth_code:
@@ -735,12 +761,12 @@ class Site:
                     if cookie_hdr:
                         get_headers2["Cookie"] = cookie_hdr
                     get_req2 = urllib.request.Request(dest_url2, headers=get_headers2, method="GET")
-                    resp2 = opener.open(get_req2, timeout=30)
-                    self._update_cookies(resp2.headers)
-                    status2 = resp2.status
-                    loc2 = resp2.headers.get("Location")
-                    page2_html = resp2.read().decode("utf-8", "replace")
-                    page2_url = resp2.geturl()
+                    with opener.open(get_req2, timeout=30) as resp2:
+                        self._update_cookies(resp2.headers)
+                        status2 = resp2.status
+                        loc2 = resp2.headers.get("Location")
+                        page2_html = resp2.read().decode("utf-8", "replace")
+                        page2_url = resp2.geturl()
                 except urllib.error.HTTPError as e2:
                     self._update_cookies(e2.headers)
                     status2 = e2.code
@@ -766,16 +792,17 @@ class Site:
             page_match = re.search(r'["\']pageId["\']\s*:\s*["\']([^"\']+)["\']', page2_html)
             page_id = page_match.group(1) if page_match else ""
 
+            p2 = FormParser()
+            p2.feed(page2_html)
             if not page_id:
-                p2 = FormParser()
-                p2.feed(page2_html)
                 page_id = p2.page_id or ""
                 if not err_msg:
                     err_msg = p2.feedback.strip()
 
             if page_id.startswith("login-otp") or "login-otp" in page2_html:
                 otp_action_match = re.search(r'["\']loginAction["\']\s*:\s*["\']([^"\']+)["\']', page2_html)
-                otp_action = html.unescape(otp_action_match.group(1).replace(r"\/", "/")) if otp_action_match else None
+                otp_action = html.unescape(otp_action_match.group(1).replace(r"\/", "/")) if otp_action_match else (html.unescape(p2.action) if p2.action else None)
+                otp_action = urllib.parse.urljoin(page2_url, otp_action) if otp_action else None
                 self._otp_context = {"action": otp_action, "verifier": verifier, "referer": page2_url}
                 self._step = {"page": "login-otp.ftl", "error": err_msg}
                 return self.finish_steps(ask_code)

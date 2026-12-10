@@ -1,6 +1,7 @@
 """The recipe book, the odds learned from the log, the Planner for Auto makes, and spotting crafts made on RemiliaNET."""
 
 import re
+import threading
 import time
 from collections import Counter, defaultdict
 from itertools import permutations
@@ -23,6 +24,7 @@ from remidex.core import (
     homes,
     log,
     read_json,
+    stamp,
     write_json,
 )
 from remidex.settings import valid_make
@@ -117,6 +119,7 @@ class Bag:
 
 _BOOK = _CATALOG = None
 _REMOVED = {"checked": 0, "at": None}
+_BOOK_LOCK = threading.RLock()
 
 
 def usable(bag, settings):
@@ -129,20 +132,22 @@ def recipe_book():
     """The community recipe book, without the recipes the game has said don't exist (see remove_recipe), and the full
     item list; or (None, {}) if they aren't installed. Looks again every few seconds for newly removed recipes."""
     global _BOOK, _CATALOG
-    if time.time() - _REMOVED["checked"] > 5:
-        _REMOVED["checked"] = time.time()
-        at = REMOVED_FILE.stat().st_mtime if REMOVED_FILE.exists() else None
-        if at != _REMOVED["at"]:
-            _REMOVED["at"], _BOOK = at, None
-    if _BOOK is None:
-        _BOOK = read_json(RECIPES_FILE) or {}
-        gone = read_json(REMOVED_FILE).get("recipes") or {}
-        if _BOOK.get("recipes"):
-            _BOOK["recipes"] = [r for r in _BOOK["recipes"] if recipe_label(r) not in gone]
-        _CATALOG = read_json(CATALOG_FILE).get("items", {})
-        _LABELS.clear()
-        _ROUTES.clear()
-    return (_BOOK if _BOOK.get("recipes") else None), _CATALOG
+    with _BOOK_LOCK:
+        if time.time() - _REMOVED["checked"] > 1:
+            _REMOVED["checked"] = time.time()
+            at = stamp(REMOVED_FILE)
+            if at != _REMOVED["at"]:
+                _REMOVED["at"], _BOOK = at, None
+        if _BOOK is None:
+            book = read_json(RECIPES_FILE) or {}
+            gone = read_json(REMOVED_FILE).get("recipes") or {}
+            if book.get("recipes"):
+                book["recipes"] = [r for r in book["recipes"] if recipe_label(r) not in gone]
+            _CATALOG = read_json(CATALOG_FILE).get("items", {})
+            _BOOK = book
+            _LABELS.clear()
+            _ROUTES.clear()
+        return (_BOOK if _BOOK.get("recipes") else None), _CATALOG
 
 
 def remove_recipe(label, tried=None):
@@ -150,25 +155,26 @@ def remove_recipe(label, tried=None):
     Everyone's Auto makes picked by recipe keep pointing at the same recipes (they're
     numbered by place in the book), and one picked by this recipe goes on by any recipe. tried: what was crafted, for
     the dashboard."""
-    book = recipe_book()[0]
-    index = next((n for n, r in enumerate(book["recipes"]) if recipe_label(r) == label), None) if book else None
-    with editing(REMOVED_FILE):
-        removed = read_json(REMOVED_FILE)
-        if label in removed.get("recipes", {}):
-            index = None  # (someone else's bot took it out already, and moved everyone's Auto makes along)
-        removed.setdefault("recipes", {})[label] = {"at": time.time(), "tried": tried}
-        write_json(REMOVED_FILE, removed)
-    everyone = dict.fromkeys([OVERRIDES_FILE, *(home / OVERRIDES_FILE.name for home in homes())])  # (this bot's, and everyone's)
-    for path in everyone if index is not None else []:
-        with editing(path):
-            overrides = read_json(path)
-            moved = False
-            for make in [overrides.get("make"), *(overrides.get("make_queue") or [])]:
-                if isinstance(make, dict) and type(make.get("recipe")) is int and make["recipe"] >= index:
-                    make["recipe"], moved = None if make["recipe"] == index else make["recipe"] - 1, True
-            if moved:
-                write_json(path, overrides)
-    _REMOVED["checked"] = 0  # the book without it, straight away
+    with _BOOK_LOCK:
+        _REMOVED["checked"] = 0
+        with editing(REMOVED_FILE):
+            removed = read_json(REMOVED_FILE)
+            already = label in removed.get("recipes", {})
+            book = recipe_book()[0]
+            index = next((n for n, r in enumerate(book["recipes"]) if recipe_label(r) == label), None) if (book and not already) else None
+            removed.setdefault("recipes", {})[label] = {"at": time.time(), "tried": tried}
+            write_json(REMOVED_FILE, removed)
+        everyone = dict.fromkeys([OVERRIDES_FILE, *(home / OVERRIDES_FILE.name for home in homes())])  # (this bot's, and everyone's)
+        for path in everyone if index is not None else []:
+            with editing(path):
+                overrides = read_json(path)
+                moved = False
+                for make in [overrides.get("make"), *(overrides.get("make_queue") or [])]:
+                    if isinstance(make, dict) and type(make.get("recipe")) is int and make["recipe"] >= index:
+                        make["recipe"], moved = None if make["recipe"] == index else make["recipe"] - 1, True
+                if moved:
+                    write_json(path, overrides)
+        _REMOVED["checked"] = 0  # the book without it, straight away
 
 
 def item_tier(key, bag, catalog):
@@ -222,12 +228,13 @@ _ROUTES = {}  # recipes_for's answers: forgotten when the recipe book or the cra
 def recipes_for(target, book, catalog):
     """The recipes that make target, and whether they make it only by chance (a random one of its group). Remembered,
     since planning asks again and again; each caller gets its own copy of the list."""
-    craft_stats()  # (if the stats have changed, that forgets what's remembered: which recipes burn sacrifices can change)
-    key = (target, id(book), id(catalog))
-    if key not in _ROUTES:
-        _ROUTES[key] = _recipes_for(target, book, catalog)
-    direct, random_route = _ROUTES[key]
-    return list(direct), random_route
+    with _BOOK_LOCK:
+        craft_stats()  # (if the stats have changed, that forgets what's remembered: which recipes burn sacrifices can change)
+        key = (target, id(book), id(catalog))
+        if key not in _ROUTES:
+            _ROUTES[key] = _recipes_for(target, book, catalog)
+        direct, random_route = _ROUTES[key]
+        return list(direct), random_route
 
 
 def _recipes_for(target, book, catalog):
@@ -311,26 +318,25 @@ _LABELS = {}
 
 def recipe_named(label):
     """The recipe a craft label stands for, or None."""
-    book = recipe_book()[0]
-    if book and not _LABELS:
-        _LABELS.update((recipe_label(r), r) for r in book["recipes"])
-    return _LABELS.get(label)
+    with _BOOK_LOCK:
+        book = recipe_book()[0]
+        if book and not _LABELS:
+            _LABELS.update((recipe_label(r), r) for r in book["recipes"])
+        return _LABELS.get(label)
 
 
 def craft_stats():
     """How each recipe has gone for you, by label: {"n": tries, "outs": {item: times it came out}, "low": proven low odds
     (see proven_low_odds)}; a failed smash is a try with nothing out. Looked at again every few seconds, so a running
     dashboard sees new crafts."""
-    if time.time() - _STATS["checked"] > 5:
-        _STATS["checked"] = time.time()
-        try:
-            at = CRAFT_STATS_FILE.stat().st_mtime
-        except OSError:
-            at = None
-        if at != _STATS["at"]:
-            _STATS.update(at=at, data=read_json(CRAFT_STATS_FILE) if at else {}, odds={})
-            _ROUTES.clear()
-    return _STATS["data"]
+    with _BOOK_LOCK:
+        if time.time() - _STATS["checked"] > 1:
+            _STATS["checked"] = time.time()
+            at = stamp(CRAFT_STATS_FILE)
+            if at != _STATS["at"]:
+                _STATS.update(at=at, data=read_json(CRAFT_STATS_FILE) if at else {}, odds={})
+                _ROUTES.clear()
+        return _STATS["data"]
 
 
 def makes(r, key, book, catalog):
@@ -340,10 +346,15 @@ def makes(r, key, book, catalog):
                or o == "trophy_green" and key.startswith("trophy_") and (catalog.get(key[7:]) or {}).get("category") == 2 for o in r["out"])
 
 
+def _safe_outs(seen):
+    outs = seen.get("outs") if isinstance(seen, dict) else None
+    return outs if isinstance(outs, dict) else {}
+
+
 def times_worked(r, seen):
     """How many of the tries seen made something r makes."""
     book, catalog = recipe_book()
-    return sum(n for k, n in seen["outs"].items() if makes(r, k, book, catalog))
+    return sum(n for k, n in _safe_outs(seen).items() if isinstance(n, (int, float)) and makes(r, k, book, catalog))
 
 
 def odds(r):
@@ -351,13 +362,14 @@ def odds(r):
     weighed against what the bot has seen once it has tried it. Getting something the recipe doesn't make (the game
     handing a Green Beetle back, say) counts as not working."""
     label = recipe_label(r)
-    stats = craft_stats()
-    if label not in _STATS["odds"]:
-        chance = 1 / LOW_ODDS_TRIES if (r.get("note") or "").startswith("Low odds") else 1
-        if seen := stats.get(label):
-            chance = (times_worked(r, seen) + chance * LEARN_WEIGHT) / (seen["n"] + LEARN_WEIGHT)
-        _STATS["odds"][label] = chance
-    return _STATS["odds"][label]
+    with _BOOK_LOCK:
+        stats = craft_stats()
+        if label not in _STATS["odds"]:
+            chance = 1 / LOW_ODDS_TRIES if (r.get("note") or "").startswith("Low odds") else 1
+            if seen := stats.get(label):
+                chance = (times_worked(r, seen) + chance * LEARN_WEIGHT) / (seen.get("n", 0) + LEARN_WEIGHT)
+            _STATS["odds"][label] = chance
+        return _STATS["odds"][label]
 
 
 def hit_rate(r, wanted, chance):
@@ -366,7 +378,7 @@ def hit_rate(r, wanted, chance):
     seen = craft_stats().get(recipe_label(r))
     if not seen:
         return chance
-    hits = sum(n for k, n in seen["outs"].items() if wanted(k))
+    hits = sum(n for k, n in _safe_outs(seen).items() if isinstance(n, (int, float)) and wanted(k))
     return (hits + chance * LEARN_WEIGHT) / (times_worked(r, seen) + LEARN_WEIGHT)
 
 
@@ -420,7 +432,7 @@ def count_craft(stats, label, made):
         seen["outs"][made] = seen["outs"].get(made, 0) + 1
 
 
-CRAFT_LINE = re.compile(r"BeetleCraft: (Assemble|Smash) (.+?)(?: -> (.+?)(?: \(sacrificing.*\))?\.(?: The hammer shattered!)?|: smash failed.*)$")
+CRAFT_LINE = re.compile(r"BeetleCraft: (Assemble|Smash) (.+?)(?: -> (.+?)(?: \((?:sacrificing|by you, on RemiliaNET)[^)]*\))?\.(?: The hammer shattered!)?|: smash failed.*)$")
 
 
 def craft_specs(mode, items, made, book, catalog):
@@ -508,10 +520,28 @@ class Planner:
     def fits(self, key, spec):
         return key == spec or (spec.startswith("@") and not key.startswith("@") and in_group(key, spec[1:], self.book, self.catalog))
 
-    def usable(self, pool, key, planned):
+    def usable(self, pool, key, planned, spare_sac=None):
         if seasonal(key) or any(self.fits(key, t) for t in self.protect):
             return False
-        return planned or key != self.sacrifice or self.spare_sacrifices > 0
+        sac = self.spare_sacrifices if spare_sac is None else spare_sac
+        return planned or key != self.sacrifice or sac > 0
+
+    def _draw(self, pool, planned, spec, reserve, spare_sac, pin=False):
+        keys = [k for k, n in pool.items()
+                if n > 0 and self.fits(k, spec) and self.usable(pool, k, planned, spare_sac)
+                and (pool[k] - (reserve[k] if not planned and k != spec else 0)) > 0]
+        if not keys:
+            return None, spare_sac
+        if pin:  # pin the rarest beetle you have a spare of
+            key = max(keys, key=lambda k: (pool[k] >= 2, item_tier(k, self.bag, self.catalog)))
+        else:  # the item itself, else the one you have most of (once what's reserved is set aside)
+            key = max(keys, key=lambda k: (k == spec, pool[k] - (reserve[k] if not planned and k != spec else 0), k))
+        if not planned and key == spec and reserve[key] > 0:
+            reserve[key] -= 1  # that step has its one now: the rest are free for "any" slots
+        pool[key] -= 1
+        if key == self.sacrifice and not planned:
+            spare_sac -= 1
+        return key, spare_sac
 
     def free(self, pool, key, spec):
         """How many of key a slot for spec may take: all of them, except that an "any ..." slot leaves alone what's reserved
@@ -526,20 +556,9 @@ class Planner:
     def take(self, spec, pin=False):
         """One of spec, from what you hold, else from what an earlier step makes: (key, None or that step's number)."""
         for pool, planned in ((self.held, False), (self.made, True)):
-            keys = [k for k, n in pool.items() if n > 0 and self.fits(k, spec) and self.usable(pool, k, planned) and self.free(pool, k, spec) > 0]
-            if not keys:
-                continue
-            if pin:  # pin the rarest beetle you have a spare of
-                key = max(keys, key=lambda k: (pool[k] >= 2, item_tier(k, self.bag, self.catalog)))
-            else:  # the item itself, else the one you have most of (once what's reserved is set aside)
-                key = max(keys, key=lambda k: (k == spec, self.free(pool, k, spec), k))
-            if pool is self.held and key == spec:
-                if self.reserve[key] > 0:
-                    self.reserve[key] -= 1  # that step has its one now: the rest are free for "any" slots
-            pool[key] -= 1
-            if key == self.sacrifice and not planned:
-                self.spare_sacrifices -= 1
-            return key, (self.made_by[key].pop() if planned else None)
+            key, self.spare_sacrifices = self._draw(pool, planned, spec, self.reserve, self.spare_sacrifices, pin=pin)
+            if key is not None:
+                return key, (self.made_by[key].pop() if planned else None)
         return None
 
     def routes(self, spec, anyway=False):
@@ -588,10 +607,15 @@ class Planner:
 
     def estimate(self, r, tries):
         cost = step_cost(r, self.bag, self.catalog)
-        need = Counter(r["in"])
-        for x, n in need.items():
-            short = max(0, n - self.available(x))
-            cost += short * self.worth(x)
+        held, made, reserve = self.held.copy(), self.made.copy(), self.reserve.copy()
+        spare_sac = self.spare_sacrifices - (1 if r["mode"] == "smash" and self.spare_sacrifices > 0 else 0)
+        for spec in sorted(r["in"], key=lambda x: x.startswith("@")):
+            for pool, planned in ((held, False), (made, True)):
+                key, spare_sac = self._draw(pool, planned, spec, reserve, spare_sac)
+                if key is not None:
+                    break
+            else:
+                cost += self.worth(spec)
         if len(r["in"]) == 3 and not self.slot3:
             cost += self.worth(KEY)
         if r["mode"] == "smash" and not self.hammer:
@@ -623,12 +647,12 @@ class Planner:
                 if self.forge and "hammer_t1" not in self.bag.hammers() and "hammer_t1" not in self.bag.smash_off:  # (you can only own one of each)
                     self.obtain("hammer_t1", depth + 1, path)
                 self.hammer = True
+            if r["mode"] == "smash" and self.spare_sacrifices > 0:
+                self.spare_sacrifices -= 1  # reserve the beetle it sacrifices before claiming inputs
             got = [None] * len(r["in"])
             # What you already hold goes first, so it's kept for this step; exact items before "any ..." slots.
             for n in sorted(range(len(r["in"])), key=lambda n: (not self.available(r["in"][n]), r["in"][n].startswith("@"))):
                 got[n] = self.obtain(r["in"][n], depth + 1, path, pin="specimen_pin" in r["in"] and r["in"][n].startswith("@"))
-            if r["mode"] == "smash" and self.spare_sacrifices > 0:
-                self.spare_sacrifices -= 1  # the beetle it sacrifices
             outs = r["out"][:1] if trophy_first and run == 0 else r["out"]
             out = (r["out"][0] if trophy_first and run == 0 else spec if spec in outs or not spec.startswith("@")
                    else next((o for o in outs if self.fits(o, spec)), spec))
@@ -660,7 +684,8 @@ def two_pass(build):
 def plan_make(bag, slot3, make, book, catalog, hunted=HUNTED_COST, target=None, beside=None, sacrifice=SACRIFICE, forge=True):
     """The plan for an Auto make: one more of its item, by its recipe if one was picked. With target, a plan for just that
     (something a step of the plan beside waits for, see ready_crafts). sacrifice: see sacrifice_kept; forge: see Planner."""
-    recipe = book["recipes"][make["recipe"]] if make.get("recipe") is not None else None
+    idx = make.get("recipe")
+    recipe = book["recipes"][idx] if type(idx) is int and 0 <= idx < len(book["recipes"]) else None
 
     def build(reserve):
         plan = Planner(bag, book, catalog, slot3, protect=make["keys"][:1] + [target] * bool(target), hunted=hunted, reserve=kept_for(beside, reserve),
@@ -810,8 +835,8 @@ def make_count(keys, bag, book):
 
 
 def make_finished(bag, make, book):
-    """Whether an Auto make is made: you hold more of it than when it was picked."""
-    return make_count(make["keys"], bag, book) > make["start"]
+    """Whether an Auto make is made: marked done, or you hold more of it than when it was picked."""
+    return bool(make.get("done")) or make_count(make["keys"], bag, book) > make["start"]
 
 
 def active_make(bag, settings, book):
@@ -832,7 +857,8 @@ def advance_queues(bag, slot3, book):
 def _advance_queues(bag, slot3, book):
     overrides, started = read_json(OVERRIDES_FILE), False
     make, queue = overrides.get("make"), [m for m in overrides.get("make_queue") or [] if isinstance(m, dict) and m.get("keys")]
-    if queue and (not valid_make(make) or make_finished(bag, make, book)):
+    out_of_range = valid_make(make) and make.get("recipe") is not None and not 0 <= make["recipe"] < len(book["recipes"])
+    if queue and (not valid_make(make) or out_of_range or make_finished(bag, make, book)):
         nxt = queue.pop(0)
         overrides.update(make=new_make(nxt["keys"], nxt.get("recipe"), bag, book), make_queue=queue)
         if overrides.get("goal"):
@@ -853,13 +879,20 @@ def _advance_queues(bag, slot3, book):
 
 
 def note_make_done(state, settings, bag, book):
-    """Logs once that the Auto make is made, and what the bot goes back to."""
+    """Logs once that the Auto make is made, marks it done in overrides so consuming the item won't restart it, and puts its log away."""
     make = settings.get("make")
     if make and book and state.get("make_done") != make["set_at"] and make_finished(bag, make, book):
         log(f"BeetleCraft: Auto make is done ({make_title(make['keys'], bag, book)}). "
             + ("Next one from the queue." if read_json(OVERRIDES_FILE).get("make_queue") else
                "Back to the quest you picked." if settings.get("goal") else "Nothing more to craft until you pick another."))
         state["make_done"] = make["set_at"]
+        if OVERRIDES_FILE.exists():
+            with editing(OVERRIDES_FILE):
+                overrides = read_json(OVERRIDES_FILE)
+                curr = overrides.get("make")
+                if isinstance(curr, dict) and curr.get("set_at") == make["set_at"] and not curr.get("done"):
+                    curr["done"] = True
+                    write_json(OVERRIDES_FILE, overrides)
         task, logs = task_id("make", settings), state.get("task_logs") or {}
         if task in logs:  # its record is put away: another of the same item later (a hammer made, broken, made again) starts afresh
             logs[finished_key(task, make)] = logs.pop(task)

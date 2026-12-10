@@ -114,4 +114,15 @@ ok([s["label"] for s in purple.steps] == ["@beetle_3 from @beetle_2 + @beetle_2"
    f"a Purple Beetle: smashed from two Green Beetles ({[s['label'] for s in purple.steps]})")
 inside = pb.Planner(greens, book, catalog, True)
 ok(inside.obtain("purple") == ("purple", "wait") and not inside.steps, "as a step toward something else, it still waits for hunts")
+
+# ---- Planner does not double-count held green beetles across smash inputs and smash sacrifices
+greens2 = pb.Bag({"inventory": {"green": 2, "hammer_t1": 1}, "crafting_slot3_unlocked": True, "hammers": [{"hammer": "hammer_t1", "break_rate": 0, "base_break_rate": 0}]}, cards)
+p2 = pb.plan_make(greens2, True, {"keys": ["purple"], "recipe": None, "set_at": 1.0, "start": 0, "paused": False}, book, catalog)
+ok(p2.steps[0]["from"].count(None) == 1 and p2.steps[0]["from"].count("wait") == 1,
+   f"with 2 green beetles, 1 is kept as the smash sacrifice so only 1 input is held ({p2.steps[0]['from']})")
+from remidex import recipes as _recipes  # noqa: E402
+one_g = pb.Planner(pb.Bag({"inventory": {"green": 1, "hammer_t1": 1}, "hammers": [{"hammer": "hammer_t1", "break_rate": 0, "base_break_rate": 0}]}, cards), book, catalog, True)
+smash_g = next(r for r in book["recipes"] if r["mode"] == "smash" and r["in"] == ["@beetle_2", "@beetle_2"])
+ok(one_g.estimate(smash_g, 1) >= _recipes.step_cost(smash_g, one_g.bag, catalog) + 2 * one_g.worth("@beetle_2") - 1e-9,
+   "estimate() reserves the smash sacrifice and never double-counts 1 green beetle across 2 inputs + sacrifice")
 ok.done()

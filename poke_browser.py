@@ -11,6 +11,7 @@ makes.
 # The bot lives in the remidex/ package; this file is how you run it, and keeps the names dashboard.py and the tests use.
 
 from remidex.core import (  # noqa: F401
+    APP_DIR,
     ASSEMBLE,
     DASH_DIR,
     FEED_US_FILE,
@@ -48,6 +49,7 @@ from remidex.settings import (  # noqa: F401
     _SETTINGS,
     current_settings,
     load_settings,
+    valid_make,
     valid_steps,
 )
 from remidex.recipes import (  # noqa: F401

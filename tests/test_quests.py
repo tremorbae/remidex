@@ -46,4 +46,7 @@ nothing = {q["id"]: q for q in quests.check(items, game, state, 0, {}, None)[0]}
 ok(nothing["pokes_100"]["have"] == 0 and nothing["streak_7"]["have"] == 0, "no history yet: nothing counted, no error")
 ok(json.dumps(shown), "it all goes to the page as JSON")
 ok(pb.quest_title("mars_rhino") == "Red Planet" and pb.quest_title("nope") == "nope", "quest titles")
+ok(len(quests.GOALS["trophy_5"]) == 5, f"trophy_5 targets 5 trinkets ({quests.GOALS['trophy_5']})")
+ok(len(quests.GOALS["species_10"]) < len(quests.SPECIES_ORDER) and len(quests.GOALS["species_20"]) < len(quests.SPECIES_ORDER),
+   "species_10 and species_20 do not list every species")
 ok.done()

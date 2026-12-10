@@ -67,8 +67,9 @@ def peek_state(path=None):
 def next_tasks(state, settings):
     """When each thing the bot does is next due ({name: time}): the next poke slot, the claims and hunts check, the
     craft check, who's poked or viewed you, and friend requests to accept. A time in the past means due now."""
-    tasks = {"poke": state.get("next_slot_at", 0), "claims": state.get("beetle_check_at", 0), "news": state.get("views_check_at", 0)}
-    tasks["craft"] = state.get("craft_check_at", 0)
+    tasks = {"claims": state.get("beetle_check_at", 0), "craft": state.get("craft_check_at", 0), "news": state.get("views_check_at", 0)}
+    if settings["pokes"] or settings["friend_requests"]:
+        tasks["poke"] = state.get("next_slot_at", 0)
     if settings["friend_requests"]:
         tasks["friends"] = state.get("accept_check_at", 0)
     return tasks
@@ -226,7 +227,7 @@ def chrome_session(state, settings):
                 break
             if not wanted and (now - opened >= SESSION_MAX or (min(tasks.values()) - now > CLOSE_WITHIN and not viewing)):
                 break  # the round's done: close the session
-            if tasks["poke"] <= now:
+            if tasks.get("poke", 9e12) <= now:
                 report(state, settings, "Poking")
                 poked += 1
                 poked_at = poke_next(site, state, settings)
@@ -242,7 +243,8 @@ def chrome_session(state, settings):
                 continue
             if viewing:  # in small batches between the pokes, so nothing waits long
                 views_until = views_until or now + VIEW_TIME
-                until = min(tasks["poke"] - 1, views_until, now + 8)
+                poke_due = tasks.get("poke")
+                until = min(poke_due - 1, views_until, now + 8) if poke_due is not None else min(views_until, now + 8)
                 if until > now:
                     if view_feed_users(site, state, until=until):
                         continue
@@ -250,7 +252,8 @@ def chrome_session(state, settings):
                 elif now >= views_until:
                     viewed = True
             report(state, settings, "Waiting")
-            wait_and_watch(site, state, TICK)
+            poke_wait = max(0.05, tasks["poke"] - now) if "poke" in tasks else TICK
+            wait_and_watch(site, state, min(TICK, poke_wait))
     finally:
         site.close()
 
@@ -300,10 +303,27 @@ def round_wanted(home):
     return chrome_due_in(latest, settings) <= 0 or any(woken)
 
 
+def _clean_orphaned_chat_files():
+    """Deletes abandoned chat uploads and .part temp files older than 1 hour."""
+    from remidex.chat import CHAT_FILES
+    if not CHAT_FILES.is_dir():
+        return
+    queued = {f["name"] for item in (read_json(CHAT_OUT_FILE).get("queue") or [])
+              if isinstance(item, dict) for f in (item.get("files") or []) if isinstance(f, dict) and isinstance(f.get("name"), str)}
+    cutoff = time.time() - 3600
+    for p in CHAT_FILES.iterdir():
+        try:
+            if p.name not in queued and p.stat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def run_round():
     """--round (the website's scheduler starts one for a bot when round_wanted says so): one round (see chrome_session),
     then the rest after it (see chrome_due_in). After a round that failed, the next starts in a minute; after two in a
     row, after the usual rest. (They're counted in the state: each round is a program of its own.)"""
+    _clean_orphaned_chat_files()
     state = read_json(STATE_FILE)
     try:
         chrome_session(state, current_settings())
