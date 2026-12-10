@@ -148,7 +148,7 @@ class Site:
                 elif k in self.cookies:
                     del self.cookies[k]
 
-    def api(self, method, path, body=None):
+    def api(self, method, path, body=None, _retry_auth=True):
         """Sends an HTTP request with saved sign-in cookies.
         Status 0 means it couldn't be sent or connection failed."""
         url = SITE + path if path.startswith("/") else path
@@ -178,6 +178,9 @@ class Site:
                         result_body = json.loads(raw.decode("utf-8", "replace")) if raw else None
                     except Exception:
                         result_body = None
+                    if status == 401 and _retry_auth and not str(path).startswith("/oidc/") and self.cookies.get("refreshToken"):
+                        if self.refresh_token():
+                            return self.api(method, path, body, _retry_auth=False)
                     note_health(status)
                     return status, result_body
             except urllib.error.HTTPError as e:
@@ -187,6 +190,9 @@ class Site:
                     result_body = json.loads(raw.decode("utf-8", "replace")) if raw else None
                 except Exception:
                     result_body = None
+                if e.code == 401 and _retry_auth and not str(path).startswith("/oidc/") and self.cookies.get("refreshToken"):
+                    if self.refresh_token():
+                        return self.api(method, path, body, _retry_auth=False)
                 note_health(e.code)
                 return e.code, result_body
             except (urllib.error.URLError, socket.timeout, OSError):
@@ -224,6 +230,8 @@ class Site:
 
     def require_sign_in(self):
         handle, status = self.signed_in_handle(wait=3)
+        if not handle and status == 401 and self.cookies.get("refreshToken") and self.refresh_token():
+            handle, status = self.signed_in_handle(wait=3)
         if handle:
             self.save_cookies()
             return handle

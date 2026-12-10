@@ -76,6 +76,7 @@ INVITE_CODES = {}  # code.upper() -> handle.lower()
 _pending_invite_deletes = set()  # handles deleted locally while Neon was unreachable
 _db = None  # Neon connection, lazy
 _db_lock = threading.RLock()
+_db_restored = False
 _synced_hashes = {}  # key -> sha256 of last synced JSON payload
 
 
@@ -111,7 +112,10 @@ def db_connect():
                 except Exception:
                     _reset_db()
             if _db is None or _db.closed:
-                _db = psycopg2.connect(DATABASE_URL)
+                try:
+                    _db = psycopg2.connect(DATABASE_URL, connect_timeout=10)
+                except TypeError:
+                    _db = psycopg2.connect(DATABASE_URL)
             return _db
         except ImportError:
             log("Website: psycopg2 not installed; install it to use Neon invites.")
@@ -294,22 +298,18 @@ def sync_shared_to_db():
             log(f"Website: couldn't sync shared state to Neon ({type(e).__name__}: {e}).")
 
 
-def restore_all_from_db():
-    """Restores sessions, user folders, and shared recipe state from Neon on ephemeral container startup."""
-    if not DATABASE_URL:
-        return
+def restore_user_from_db(handle):
+    """Restores one user's folder on demand from Neon user_state when missing on disk."""
+    if not DATABASE_URL or not HANDLE.fullmatch(handle):
+        return False
     with _db_lock:
         db = db_connect()
         if not db:
-            return
+            return False
         try:
             with db.cursor() as cur:
-                cur.execute("SELECT token_hash, handle, created_at, seen_at FROM sessions WHERE seen_at > %s", (time.time() - SESSION_FOR,))
-                db_sessions = cur.fetchall()
-                cur.execute("SELECT handle, payload FROM user_state")
-                db_users = cur.fetchall()
-                cur.execute("SELECT key, payload FROM shared_state")
-                db_shared = cur.fetchall()
+                cur.execute("SELECT payload FROM user_state WHERE handle = %s", (handle,))
+                row = cur.fetchone()
             db.commit()
         except Exception as e:
             try:
@@ -317,8 +317,51 @@ def restore_all_from_db():
             except Exception:
                 pass
             _reset_db()
-            log(f"Website: couldn't restore state from Neon ({type(e).__name__}: {e}).")
-            return
+            log(f"Website: couldn't restore ~{handle} from Neon ({type(e).__name__}: {e}).")
+            return False
+    if not row or not row[0]:
+        return False
+    try:
+        data = json.loads(row[0])
+    except ValueError:
+        return False
+    restored = apply_user_snapshot(USERS_DIR / handle, data)
+    _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return restored
+
+
+def restore_all_from_db(retries=1):
+    """Restores sessions, user folders, and shared recipe state from Neon on ephemeral container startup."""
+    global _db_restored
+    if not DATABASE_URL:
+        return
+    db_sessions = db_users = db_shared = None
+    for attempt in range(max(1, retries)):
+        with _db_lock:
+            db = db_connect()
+            if db:
+                try:
+                    with db.cursor() as cur:
+                        cur.execute("SELECT token_hash, handle, created_at, seen_at FROM sessions WHERE seen_at > %s", (time.time() - SESSION_FOR,))
+                        db_sessions = cur.fetchall()
+                        cur.execute("SELECT handle, payload FROM user_state")
+                        db_users = cur.fetchall()
+                        cur.execute("SELECT key, payload FROM shared_state")
+                        db_shared = cur.fetchall()
+                    db.commit()
+                    break
+                except Exception as e:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    _reset_db()
+                    log(f"Website: couldn't restore state from Neon ({type(e).__name__}: {e}).")
+        if attempt + 1 < retries:
+            time.sleep(0.5 * (attempt + 1))
+    if db_sessions is None:
+        return
+    _db_restored = True
 
     if db_sessions:
         saved = read_json(SESSIONS_FILE)
@@ -672,11 +715,15 @@ def is_admin(handle):
 
 
 def _invite_refresh_loop():
-    """Re-fetch invites and sync user/shared state to Neon every INVITE_REFRESH seconds."""
+    """Re-fetch invites and sync user/shared/session state to Neon every INVITE_REFRESH seconds."""
     while True:
         try:
             time.sleep(INVITE_REFRESH)
+            if DATABASE_URL and not _db_restored:
+                restore_all_from_db(retries=1)
             refresh_invites()
+            if sessions:
+                sessions.sync_all_to_db()
             for home in homes():
                 sync_user_to_db(home)
             sync_shared_to_db()
@@ -767,7 +814,7 @@ class Sessions:
     """RemiDex's own sign-ins: a random token in a cookie, kept here only as a hash, for SESSION_FOR after it was last used."""
 
     def __init__(self, path):
-        self.path, self.lock = path, threading.Lock()
+        self.path, self.lock, self._synced = path, threading.Lock(), {}
         saved = read_json(path)
         self.known = {k: v for k, v in saved.items() if isinstance(v, dict) and isinstance(v.get("handle"), str)}
 
@@ -781,11 +828,11 @@ class Sessions:
     @staticmethod
     def _db_upsert(token_hash, entry):
         if not DATABASE_URL:
-            return
+            return False
         with _db_lock:
             db = db_connect()
             if not db:
-                return
+                return False
             try:
                 with db.cursor() as cur:
                     cur.execute("""INSERT INTO sessions (token_hash, handle, created_at, seen_at)
@@ -793,12 +840,37 @@ class Sessions:
                                    ON CONFLICT (token_hash) DO UPDATE SET seen_at = EXCLUDED.seen_at""",
                                 (token_hash, entry["handle"], entry["at"], entry["seen"]))
                 db.commit()
+                return True
             except Exception:
                 try:
                     db.rollback()
                 except Exception:
                     pass
                 _reset_db()
+                return False
+
+    @staticmethod
+    def _db_fetch(token_hash):
+        if not DATABASE_URL:
+            return None
+        with _db_lock:
+            db = db_connect()
+            if not db:
+                return None
+            try:
+                with db.cursor() as cur:
+                    cur.execute("SELECT handle, created_at, seen_at FROM sessions WHERE token_hash = %s", (token_hash,))
+                    row = cur.fetchone()
+                db.commit()
+                if row and isinstance(row[0], str):
+                    return {"handle": row[0], "at": float(row[1]), "seen": float(row[2])}
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _reset_db()
+        return None
 
     @staticmethod
     def _db_delete(keys):
@@ -819,6 +891,19 @@ class Sessions:
                     pass
                 _reset_db()
 
+    def sync_all_to_db(self):
+        """Persists any unsynced or touched active sessions to Neon (retrying transient DB failures)."""
+        if not DATABASE_URL:
+            return
+        now = time.time()
+        with self.lock:
+            pending = [(k, dict(v)) for k, v in self.known.items()
+                       if now - v.get("seen", 0) <= SESSION_FOR and self._synced.get(k) != v.get("seen")]
+        for k, entry in pending:
+            if self._db_upsert(k, entry):
+                with self.lock:
+                    self._synced[k] = entry["seen"]
+
     def new(self, handle):
         token = secrets.token_urlsafe(32)
         k = self.key(token)
@@ -826,7 +911,9 @@ class Sessions:
         with self.lock:
             self.known[k] = entry
             self.save()
-        self._db_upsert(k, entry)
+        if self._db_upsert(k, entry):
+            with self.lock:
+                self._synced[k] = entry["seen"]
         return token
 
     def who(self, token):
@@ -837,6 +924,15 @@ class Sessions:
         updated = None
         with self.lock:
             entry = self.known.get(k)
+        if entry is None and DATABASE_URL:
+            fetched = self._db_fetch(k)
+            if fetched and time.time() - fetched["seen"] <= SESSION_FOR:
+                with self.lock:
+                    entry = self.known.setdefault(k, fetched)
+                    self._synced[k] = fetched["seen"]
+                    self.save()
+        with self.lock:
+            entry = self.known.get(k)
             if not entry or time.time() - entry["seen"] > SESSION_FOR:
                 return None
             if time.time() - entry["seen"] > 3600:  # (noted at most hourly)
@@ -844,8 +940,9 @@ class Sessions:
                 self.save()
                 updated = dict(entry)
             handle = entry["handle"]
-        if updated:
-            self._db_upsert(k, updated)
+        if updated and self._db_upsert(k, updated):
+            with self.lock:
+                self._synced[k] = updated["seen"]
         return handle
 
     def drop(self, token=None, handle=None):
@@ -854,6 +951,7 @@ class Sessions:
             gone = [k for k, v in self.known.items() if (token and k == self.key(token)) or (handle and v["handle"] == handle)]
             for key in gone:
                 del self.known[key]
+                self._synced.pop(key, None)
             self.save()
         if gone:
             self._db_delete(gone)
@@ -863,6 +961,7 @@ class Sessions:
             old = [k for k, v in self.known.items() if time.time() - v["seen"] > SESSION_FOR]
             for key in old:
                 del self.known[key]
+                self._synced.pop(key, None)
             if old:
                 self.save()
         if old:
@@ -1139,12 +1238,16 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- who's asking
     def cookies(self):
-        jar = http.cookies.SimpleCookie()
-        try:
-            jar.load(self.headers.get("Cookie") or "")
-        except http.cookies.CookieError:
-            return {}
-        return {k: m.value for k, m in jar.items()}
+        out = {}
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, eq, value = part.strip().partition("=")
+            name = name.strip()
+            if eq and name:
+                val = value.strip()
+                if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                    val = val[1:-1]
+                out[name] = val
+        return out
 
     def address(self):
         """Where the request came from: the site's proxies say (Cloudflare, then the host's own)."""
@@ -1155,8 +1258,12 @@ class Handler(BaseHTTPRequestHandler):
         """(RemiDex sign-in token, the person's folder), or (None, None)."""
         token = self.cookies().get(COOKIE)
         handle = sessions.who(token)
-        home = USERS_DIR / handle if handle and HANDLE.fullmatch(handle) and invited(handle) else None  # (not invited any more: signed out)
-        return (token, home) if home and home.is_dir() else (None, None)
+        if not (handle and HANDLE.fullmatch(handle) and invited(handle)):  # (not invited any more: signed out)
+            return None, None
+        home = USERS_DIR / handle
+        if not home.is_dir():
+            restore_user_from_db(handle)
+        return (token, home) if home.is_dir() else (None, None)
 
     def our_host(self):
         return (self.headers.get("Host") or "").lower() in HOSTS
@@ -1273,7 +1380,11 @@ class Handler(BaseHTTPRequestHandler):
             run = signins.get(pending) if pending else None
         if self.command == "GET" and path == "/api/sign-in":
             if run is None:
-                return self.answer_json({"signed_in": signed_in(home), "running": False, "step": None, "error": None, "attempt": None, "handle": None, "hue": 204})
+                known_handle = home.name if home is not None and invited(home.name) else None
+                return self.answer_json({
+                    "signed_in": signed_in(home), "running": False, "step": None, "error": None, "attempt": None,
+                    "handle": known_handle, "needs_code": known_handle is None and not invited("*"), "hue": 204,
+                })
             status, said = self.ask_desk(run.home, "GET", "/api/sign-in")
             if status != 200:
                 return self.answer_json({"signed_in": False, "running": False, "step": None, "error": "RemiDex lost track of the sign-in. Try again", "attempt": None, "hue": 204})
@@ -1289,7 +1400,7 @@ class Handler(BaseHTTPRequestHandler):
                     actual_invited = actual_handle in INVITES
                     actual_code = ((INVITE_DETAILS.get(actual_handle) or {}).get("code") or "").strip().upper()
                 if not open_invites and actual_invited:
-                    if actual_code and run_code != actual_code:
+                    if actual_code and run_code != actual_code and not (home is not None and home.name == actual_handle):
                         desks.stop(run.home)
                         shutil.rmtree(run.home, ignore_errors=True)
                         log(f"Website: rejected ~{actual_handle} (invite code mismatch).")
@@ -1388,7 +1499,10 @@ class Handler(BaseHTTPRequestHandler):
                 asked = {}
             target_handle = str(asked.get("handle") or "").strip().lstrip("~").lower() if isinstance(asked, dict) else ""
             provided_code = str(asked.get("code") or "").strip().upper() if isinstance(asked, dict) else ""
-            if provided_code:
+            authed_home = home is not None and invited(home.name) and (not target_handle or target_handle == home.name)
+            if authed_home and not target_handle:
+                target_handle = home.name
+            if provided_code and not authed_home:
                 with _invites_lock:
                     code_target = INVITE_CODES.get(provided_code, "")
                 if code_target:
@@ -1402,8 +1516,10 @@ class Handler(BaseHTTPRequestHandler):
                 stored_code = (info.get("code") or "").strip().upper()
             if not target_ok:
                 return self.answer(403, b"RemiDex is invite-only right now")
-            if not open_invites and stored_code and provided_code != stored_code:
+            if not open_invites and not authed_home and stored_code and provided_code != stored_code:
                 return self.answer_json({"error": "Valid invite code required to sign in"}, status=403)
+            if authed_home and stored_code and not provided_code:
+                provided_code = stored_code
             address = self.address()
             with signins_lock:
                 recent = [t for t in started_from.get(address, []) if time.time() - t < SIGN_INS_PER_ADDRESS[1]]
@@ -1717,9 +1833,10 @@ def main():
     for folder in (DATA, USERS_DIR, SHARED_DIR, SIGNING_IN_DIR):
         folder.mkdir(parents=True, exist_ok=True)
     ensure_invites_table()  # make sure Neon tables exist (invites, sessions, user_state, shared_state)
-    restore_all_from_db()   # restore ephemeral disk state from Neon before seeding so Neon stats aren't overwritten
+    restore_all_from_db(retries=3)  # restore ephemeral disk state from Neon before seeding so Neon stats aren't overwritten
     add_seed()
     sessions = Sessions(SESSIONS_FILE)
+    sessions.sync_all_to_db()
     scheduler = Scheduler(rounds_most())
     scheduler.start()
     refresh_invites()  # load invites from Neon + disk + env var
@@ -1737,6 +1854,8 @@ def main():
         leaving.set()
         scheduler.stop_all()
         desks.stop_all()
+        if sessions:
+            sessions.sync_all_to_db()
         for home in homes():
             sync_user_to_db(home)
         sync_shared_to_db()

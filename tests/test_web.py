@@ -5,6 +5,7 @@ time; recipe results and the activity feed are shared, news about someone goes t
 folder, a stand-in for the sign-in, each person's real dashboard run offline, stand-in rounds: nothing reaches RemiliaNET)."""
 import http.client
 import json
+import shutil
 import sys
 import threading
 import time
@@ -580,16 +581,32 @@ class FakeCursor:
         return False
 
     def execute(self, sql, params=()):
+        self.rows = []
         if self.state.get("fail_delete") and "DELETE FROM invites" in sql:
             raise RuntimeError("transient neon blip")
         if sql.startswith("SELECT handle, code"):
             self.rows = [(h, v.get("code"), v.get("claimed", False)) for h, v in self.state["invites"].items()]
+        elif sql.startswith("SELECT handle, created_at, seen_at FROM sessions WHERE token_hash ="):
+            row = self.state.setdefault("sessions", {}).get(params[0])
+            if row:
+                self.rows = [(row["handle"], row["created_at"], row["seen_at"])]
         elif sql.startswith("SELECT token_hash"):
-            self.rows = []
+            self.rows = [(k, v["handle"], v["created_at"], v["seen_at"]) for k, v in self.state.setdefault("sessions", {}).items()]
+        elif sql.startswith("SELECT payload FROM user_state WHERE handle ="):
+            p = self.state.setdefault("users", {}).get(params[0])
+            if p is not None:
+                self.rows = [(p,)]
         elif sql.startswith("SELECT handle, payload FROM user_state"):
-            self.rows = []
+            self.rows = list(self.state.setdefault("users", {}).items())
         elif sql.startswith("SELECT key, payload FROM shared_state"):
             self.rows = list(self.state["shared"].items())
+        elif "INSERT INTO sessions" in sql:
+            self.state.setdefault("sessions", {})[params[0]] = {"handle": params[1], "created_at": params[2], "seen_at": params[3]}
+        elif "DELETE FROM sessions WHERE token_hash = ANY" in sql:
+            for k in params[0]:
+                self.state.setdefault("sessions", {}).pop(k, None)
+        elif "INSERT INTO user_state" in sql:
+            self.state.setdefault("users", {})[params[0]] = params[1]
         elif "INSERT INTO invites" in sql:
             h = params[0]
             c = params[1] if len(params) > 1 else None
@@ -604,6 +621,9 @@ class FakeCursor:
 
     def fetchall(self):
         return self.rows
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
 
 
 class FakeConn:
@@ -662,6 +682,41 @@ try:
     gen_code = web.generate_invite_code("neon_ci_user")
     ok("neon_ci_user" in fake_db_state["invites"] and fake_db_state["invites"]["neon_ci_user"]["code"] == gen_code,
        "add_invite + generate_invite_code persist to Neon cleanly")
+
+    # Lazy DB recovery: if local sessions cache and user folder are wiped, Handler.session restores both from Neon on demand
+    ci_home = web.USERS_DIR / "neon_ci_user"
+    ci_home.mkdir(parents=True, exist_ok=True)
+    pb.write_json(ci_home / "cookies.json", {"cookies": [{"name": "session", "value": "neon_ci_user"}]})
+    pb.write_json(ci_home / "state.json", {"handle": "neon_ci_user"})
+    web.sync_user_to_db(ci_home)
+    ci_tok = web.sessions.new("neon_ci_user")
+    ci_cookie = f"bad=\"broken; remidex={ci_tok}"
+    with web.sessions.lock:
+        web.sessions.known.clear()
+        web.sessions.save()
+    shutil.rmtree(ci_home)
+    rec_status = ask("/api/status", cookie=ci_cookie)[0]
+    ok(rec_status == 200 and ci_home.is_dir(),
+       f"Handler.session lazily restores session + user folder from Neon even alongside a malformed sibling cookie ({rec_status})")
+
+    # Returning authenticated user with needs_login skips the Invite code prompt
+    pb.write_json(ci_home / "state.json", {"handle": "neon_ci_user", "needs_login": True})
+    reauth_info = json.loads(ask("/api/sign-in", cookie=f"remidex={ci_tok}")[2])
+    ok(reauth_info.get("signed_in") is False and reauth_info.get("handle") == "neon_ci_user" and reauth_info.get("needs_code") is False,
+       f"GET /api/sign-in identifies already-signed-in RemiDex user instead of re-prompting for invite code ({reauth_info})")
+    fake.handle, fake.polls = "neon_ci_user", 0
+    web.started_from.clear()
+    re_st, re_hdrs, _ = ask("/api/sign-in", {"email": "ci@example.com", "password": "pw", "handle": "neon_ci_user"}, cookie=f"remidex={ci_tok}")
+    re_pend = set_cookies(re_hdrs)["remidex_signin"][0]
+    for _ in range(5):
+        re_said = json.loads(ask("/api/sign-in", cookie=f"remidex={ci_tok}; remidex_signin={re_pend}")[2])
+        if re_said.get("error") or re_said.get("signed_in"):
+            break
+    ok(re_st == 200 and re_said.get("signed_in") is True,
+       f"authenticated user with needs_login can re-sign in without re-entering invite code ({re_said})")
+
+    web.desks.stop(ci_home)
+    shutil.rmtree(ci_home, ignore_errors=True)
     web.remove_invite("neon_ci_user")
 finally:
     web._reset_db()

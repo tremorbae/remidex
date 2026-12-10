@@ -397,6 +397,43 @@ try:
     dashboard.restore_backup({"overrides": {"goal_paused": False}, "state": {"needs_login": False}})
     ok(pb.read_json(dash_state).get("needs_login") is True,
        "restore_backup preserves server-controlled needs_login flag")
+
+    # 3. Site.require_sign_in refreshes expired authToken via refreshToken on 401 before raising NeedsLogin
+    refresh_calls = []
+    rt_cookies = tmp / "rt_cookies.json"
+    pb.write_json(rt_cookies, {"cookies": [{"name": "authToken", "value": "expired"}, {"name": "refreshToken", "value": "rt-1"}]})
+    real_rt_open = browser.urllib.request.urlopen
+
+    def rt_urlopen(req, timeout=None):
+        url = req.full_url
+        if "/oidc/" in url:
+            refresh_calls.append(url)
+            if req.headers.get("X-Fail") or getattr(rt_urlopen, "fail_refresh", False):
+                raise urllib.error.HTTPError(url, 400, "Bad", {}, None)
+            return FakeResponse({"access_token": "fresh-jwt", "refresh_token": "rt-2"}, status=200)
+        auth = req.get_header("Authorization")
+        if "/api/profile/whoami" in url:
+            if auth == "Bearer fresh-jwt":
+                return FakeResponse({"handle": "rt_user"}, status=200)
+            return FakeResponse({"error": "expired"}, status=401)
+        return FakeResponse({}, status=404)
+
+    browser.urllib.request.urlopen = rt_urlopen
+    try:
+        rt_site = browser.Site(cookies_file=rt_cookies)
+        got_handle = rt_site.require_sign_in()
+        ok(got_handle == "rt_user" and len(refresh_calls) == 1 and rt_site.cookies.get("refreshToken") == "rt-2",
+           f"require_sign_in auto-refreshes expired authToken via refreshToken ({got_handle}, {len(refresh_calls)})")
+        rt_site.cookies["authToken"] = "expired2"
+        rt_urlopen.fail_refresh = True
+        try:
+            rt_site.require_sign_in()
+            raised_login = False
+        except browser.NeedsLogin:
+            raised_login = True
+        ok(raised_login, "require_sign_in raises NeedsLogin when refreshToken also fails")
+    finally:
+        browser.urllib.request.urlopen = real_rt_open
 finally:
     support.patch(OVERRIDES_FILE=orig_ovr, STATE_FILE=orig_state, LOOKING_FILE=orig_look)
 ok.done()

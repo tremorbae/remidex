@@ -111,13 +111,14 @@ const keepHandle = h => { handle = h; try { h ? sessionStorage.setItem(HANDLE_KE
 const CODE_KEY = "remidexInviteCode";
 let inviteCodeVal = (() => { try { return sessionStorage.getItem(CODE_KEY) || ""; } catch { return ""; } })();
 const keepInviteCode = c => { inviteCodeVal = c || ""; try { c ? sessionStorage.setItem(CODE_KEY, c) : sessionStorage.removeItem(CODE_KEY); } catch {} };
-let state = {}, timer = 0, sending = false, stopping = false, ownError = null, asked = null, lastError = null;  // asked: the code step shown last
+let state = {}, timer = 0, sending = false, stopping = false, ownError = null, asked = null, lastError = null, dismissedHome = false;  // asked: the code step shown last
 
 function show(s) {  // how it's going (GET /api/sign-in): {signed_in, running, step, error, attempt, hue}
   state = s;
   if (s.signed_in) { remember(null); keepHandle(null); keepInviteCode(null); location.replace("/"); return; }  // signed in: on to the dashboard
   if (typeof s.hue === "number") document.documentElement.style.setProperty("--h", s.hue);
   if (!s.running) stopping = false;
+  if (!dismissedHome && !s.running && !handle && s.handle && s.needs_code === false) keepHandle(s.handle);
   const codeStep = s.running && !stopping && (s.step === "code" || s.step === "checking");
   if (asked && !codeStep) ownError = null;  // (what the code box said doesn't carry over)
   const askHandle = !codeStep && !handle && !s.running && !sending;  // invite-only: the handle first, then the password
@@ -210,6 +211,7 @@ $("handleForm").onsubmit = async e => {
 };
 
 $("notMe").onclick = () => {
+  dismissedHome = true;
   keepHandle(null);
   keepInviteCode(null);
   $("inviteCode").value = "";

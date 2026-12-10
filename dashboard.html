@@ -3216,11 +3216,21 @@ async function refresh() {
   const seq = ++refreshSeq;
   try {
     const r = await fetch("/api/status", {cache: "no-store"});
-    if (r.status === 401) { location.replace("/"); return; }  // (the website: signed out of RemiDex meanwhile, in another tab say)
-    const answer = r.ok ? await r.json() : null;  // (anything else, like the host's error page while RemiDex restarts, is no answer)
-    if (!answer || typeof answer !== "object") throw new Error(`HTTP ${r.status}`);
-    if (seq !== refreshSeq) return;
-    data = answer; fetchedAt = Date.now() / 1000;
+    if (r.status === 401) {
+      await new Promise(ok => setTimeout(ok, 800));
+      const r2 = await fetch("/api/status", {cache: "no-store"}).catch(() => null);
+      if (r2 && r2.status === 401) { location.replace("/"); return; }
+      if (!r2 || !r2.ok) throw new Error(`HTTP ${r2 ? r2.status : 0}`);
+      const answer2 = await r2.json();
+      if (!answer2 || typeof answer2 !== "object") throw new Error("HTTP 200");
+      if (seq !== refreshSeq) return;
+      data = answer2; fetchedAt = Date.now() / 1000;
+    } else {
+      const answer = r.ok ? await r.json() : null;  // (anything else, like the host's error page while RemiDex restarts, is no answer)
+      if (!answer || typeof answer !== "object") throw new Error(`HTTP ${r.status}`);
+      if (seq !== refreshSeq) return;
+      data = answer; fetchedAt = Date.now() / 1000;
+    }
   } catch (e) {
     if (seq !== refreshSeq) return;
     $("dot").className = "status bad"; $("handle").textContent = "dashboard offline";
@@ -3233,14 +3243,15 @@ async function refresh() {
 refresh(); setInterval(() => { try { render(false); } catch {} }, 1000);
 // Live: the server says "changed" the moment anything shown here changes, and the page updates straight away. The timer is
 // only a safety net (and what keeps it going if the live connection drops).
-let live = false, lastRefresh = 0, refreshTimer = null;
+let live = false, lastRefresh = 0, refreshTimer = null, activeStream = null;
 function refreshSoon() {  // at most about once a second, however many changes come at once
   if (refreshTimer) return;
   refreshTimer = setTimeout(() => { refreshTimer = null; lastRefresh = Date.now(); refresh(); }, Math.max(150, 1500 - (Date.now() - lastRefresh)));
 }
 let lostAt = 0;  // when the live connection went (0: it's there)
 function listen() {
-  const stream = new EventSource("/api/stream");
+  if (activeStream && activeStream.readyState !== EventSource.CLOSED) return;
+  const stream = activeStream = new EventSource("/api/stream");
   stream.onmessage = () => { live = true; refreshSoon(); };
   stream.onopen = () => {
     live = true;
@@ -3252,6 +3263,7 @@ function listen() {
     lostAt = lostAt || Date.now();
     if (stream.readyState === EventSource.CLOSED) {
       try { stream.close(); } catch (e) {}
+      if (activeStream === stream) activeStream = null;
       setTimeout(listen, 5000);  // (refused outright, as while it restarts: the browser won't ask again by itself)
     }
   };
@@ -3263,6 +3275,13 @@ const looking = () => {
   fetch("/api/looking", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({tab: tabId})}).catch(() => {});
 };
 looking(); setInterval(looking, 8000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    looking();
+    refreshSoon();
+    if ("EventSource" in window && !live) listen();
+  }
+});
 window.addEventListener("pagehide", () => {
   try {
     navigator.sendBeacon("/api/leaving", new Blob([JSON.stringify({tab: tabId})], {type: "application/json"}));
