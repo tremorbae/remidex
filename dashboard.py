@@ -138,7 +138,7 @@ def fetch_once(url, local):
     """The file kept at local, downloaded from url the first time (up to 20 MB). Returns its bytes, or None if unavailable."""
     if not local.exists():
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": bot.USER_AGENT}), timeout=4) as r:
+            with browser.open_request(urllib.request.Request(url, headers={"User-Agent": bot.USER_AGENT}), timeout=4) as r:
                 data = r.read(20 * 1024 * 1024)
         except (OSError, http.client.HTTPException, ValueError):
             return None
@@ -172,7 +172,7 @@ def live_friends(handle, fresh=False):
         query = urllib.parse.urlencode({"username": handle, "page": page, "limit": 50})
         try:
             request = urllib.request.Request(f"{bot.SITE}/api/profile/friends?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"})
-            with urllib.request.urlopen(request, timeout=4) as r:
+            with browser.open_request(request, timeout=4) as r:
                 body = json.load(r)
         except (OSError, http.client.HTTPException, ValueError, AttributeError):
             with _live_friends_lock:
@@ -204,7 +204,7 @@ def live_profile(handle):
         return hit[1]
     try:
         request = urllib.request.Request(f"{bot.SITE}/api/profile/~{urllib.parse.quote(handle, safe='')}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=4) as r:
+        with browser.open_request(request, timeout=4) as r:
             user = json.load(r).get("user")
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         user = None
@@ -394,7 +394,7 @@ def mention_search(typed):
         return hit[1]
     query = urllib.parse.urlencode({"q": typed, "limit": 6})
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"{bot.SITE}/api/profile/search?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"}), timeout=8) as r:
+        with browser.open_request(urllib.request.Request(f"{bot.SITE}/api/profile/search?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"}), timeout=8) as r:
             found = json.load(r).get("result")
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return []
@@ -2065,7 +2065,7 @@ class Handler(BaseHTTPRequestHandler):
         headers = {"User-Agent": bot.USER_AGENT, **({"Range": asked} if asked and re.fullmatch(r"bytes=\d*-\d*", asked) else {})}
         started = False
         try:
-            with urllib.request.urlopen(urllib.request.Request(f"{bot.SITE}/media/{media_id}", headers=headers), timeout=20) as r:
+            with browser.open_request(urllib.request.Request(f"{bot.SITE}/media/{media_id}", headers=headers), timeout=20) as r:
                 kind = (r.headers.get("Content-Type") or "").split(";")[0]
                 if not (kind.startswith("video/") or kind == "application/octet-stream"):  # (some come as a plain file: still a video)
                     self.send_error(404)

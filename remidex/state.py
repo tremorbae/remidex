@@ -9,6 +9,7 @@ import urllib.request
 
 import quests
 import store
+from remidex.browser import open_request
 from remidex.core import (
     DASH_DIR,
     GAME_FILE,
@@ -155,7 +156,7 @@ def save_picture(site, handle, url):
         picture = site.download(url)
     elif url.startswith("https://pfp.remilia.net/"):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as r:
+            with open_request(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as r:
                 picture = r.read(10 * 1024 * 1024)
         except OSError:
             picture = None

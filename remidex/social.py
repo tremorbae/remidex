@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 
 import store
+from remidex.browser import open_stream
 from remidex.core import (
     APP_DIR,
     DASH_DIR,
@@ -585,7 +586,7 @@ def watch_feed():
     while True:
         try:
             request = urllib.request.Request(FEED_URL, headers={"User-Agent": USER_AGENT, "Accept": "text/event-stream"})
-            with urllib.request.urlopen(request, timeout=FEED_IDLE_TIMEOUT) as stream:
+            with open_stream(request, timeout=FEED_IDLE_TIMEOUT) as stream:
                 drops = 0
                 for raw in stream:
                     line = raw.decode("utf-8", "replace").strip()

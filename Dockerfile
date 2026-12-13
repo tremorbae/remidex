@@ -2,7 +2,7 @@
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 REMIDEX_DATA=/data
-RUN pip install --no-cache-dir "psycopg2-binary>=2.9.9,<3.0" \
+RUN pip install --no-cache-dir "psycopg2-binary>=2.9.9,<3.0" "curl_cffi>=0.13,<0.14" \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home remidex
 
