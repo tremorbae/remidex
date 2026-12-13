@@ -4,7 +4,6 @@ and signs in via direct HTTP."""
 import base64
 import hashlib
 import html
-import io
 import json
 import queue
 import re
@@ -16,15 +15,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-
-try:
-    from curl_cffi import requests as _browser_http
-except ImportError:
-    _browser_http = None
 from html.parser import HTMLParser
 from pathlib import Path
-
-from remidex.passcheck import is_challenge, through_chrome
 
 from remidex.core import (
     APP_DIR,
@@ -103,162 +95,6 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class _HeaderBag:
-    """The few header lookups sign-in uses, for a curl_cffi response."""
-
-    def __init__(self, items):
-        self._items = [(str(key), value) for key, value in items]
-
-    def get(self, name, default=None):
-        for key, value in self._items:
-            if key.lower() == name.lower():
-                return value
-        return default
-
-    def get_all(self, name):
-        return [value for key, value in self._items if key.lower() == name.lower()]
-
-    def getlist(self, name):
-        return self.get_all(name)
-
-
-class _BodyResponse:
-    def __init__(self, status, headers, body, url):
-        self.status = status
-        self.headers = headers
-        self._body = body or b""
-        self._url = url
-
-    def read(self, n=-1):
-        if n is None or n < 0:
-            data, self._body = self._body, b""
-            return data
-        data, self._body = self._body[:n], self._body[n:]
-        return data
-
-    def geturl(self):
-        return self._url
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
-def _urlopen_is_patched():
-    """Offline tests replace urllib.request.urlopen. That replacement has to keep winning."""
-    return getattr(urllib.request.urlopen, "__module__", "") != "urllib.request"
-
-
-# Impersonation sets Chrome's User-Agent, client hints, and header order. Passing
-# the bot's own User-Agent leaves those hints saying Chrome while the User-Agent
-# says a script, which is enough for Cloudflare to challenge a datacenter address.
-_BROWSER_OWNED_HEADERS = {"user-agent", "accept-encoding", "connection", "host"}
-
-
-def _outbound_headers(request):
-    headers = {}
-    for key, value in request.header_items():
-        if key.lower() in _BROWSER_OWNED_HEADERS and not _urlopen_is_patched() and _browser_http is not None:
-            continue
-        headers[key] = value
-    return headers
-
-
-def open_request(request, timeout=30, redirects=True):
-    """Fetches request.
-
-    Cloudflare in front of RemiliaNET answers Python's own TLS fingerprint with a
-    JavaScript challenge ("Just a moment..."), which has no sign-in form. A Chrome
-    fingerprint receives the real page.
-    """
-    if _browser_http is None or _urlopen_is_patched():
-        if redirects:
-            return urllib.request.urlopen(request, timeout=timeout)
-        return urllib.request.build_opener(NoRedirectHandler).open(request, timeout=timeout)
-    try:
-        response = _browser_http.request(
-            request.get_method(),
-            request.full_url,
-            data=request.data,
-            headers=_outbound_headers(request),
-            timeout=timeout,
-            allow_redirects=redirects,
-            impersonate="chrome136",
-        )
-    except Exception as error:
-        raise urllib.error.URLError(error) from error
-    headers = _HeaderBag(response.headers.multi_items())
-    body = response.content or b""
-    url = str(response.url)
-    if is_challenge(headers, body) and not _urlopen_is_patched():
-        cleared = _response_from_chrome(request, timeout, redirects)
-        if cleared is not None:
-            return cleared
-    if response.status_code >= 400:
-        raise urllib.error.HTTPError(url, response.status_code, "error", headers, io.BytesIO(body))
-    return _BodyResponse(response.status_code, headers, body, url)
-
-
-def _response_from_chrome(request, timeout, redirects):
-    """The same request, done in Chrome, as a response open_request's callers already handle."""
-    got = through_chrome(request, timeout, redirects)
-    if got is None:
-        return None
-    status, pairs, body, url = got
-    headers = _HeaderBag(pairs)
-    if status >= 400:
-        raise urllib.error.HTTPError(url, status, "error", headers, io.BytesIO(body))
-    return _BodyResponse(status, headers, body, url)
-
-
-class _LineStream:
-    """Lines from a curl_cffi stream, shaped like urllib's response."""
-
-    def __init__(self, response):
-        self._response = response
-        self.status = response.status_code
-        self.headers = _HeaderBag(response.headers.multi_items())
-
-    def __iter__(self):
-        for line in self._response.iter_lines():
-            yield line.encode("utf-8") if isinstance(line, str) else line
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self._response.close()
-        return False
-
-
-def open_stream(request, timeout=30):
-    """Like open_request, but the body is read as a line stream (the activity feed)."""
-    if _browser_http is None or _urlopen_is_patched():
-        return urllib.request.urlopen(request, timeout=timeout)
-    try:
-        response = _browser_http.request(
-            request.get_method(),
-            request.full_url,
-            data=request.data,
-            headers=_outbound_headers(request),
-            timeout=timeout,
-            allow_redirects=True,
-            impersonate="chrome136",
-            stream=True,
-        )
-    except Exception as error:
-        raise urllib.error.URLError(error) from error
-    if response.status_code >= 400:
-        headers = _HeaderBag(response.headers.multi_items())
-        body = response.content or b""
-        url = str(response.url)
-        response.close()
-        raise urllib.error.HTTPError(url, response.status_code, "error", headers, io.BytesIO(body))
-    return _LineStream(response)
-
-
 _SAFE_SITE_HOST = urllib.parse.urlparse(SITE).netloc.lower()
 
 
@@ -334,7 +170,7 @@ class Site:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         for _ in range(5):
             try:
-                with open_request(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=30) as resp:
                     self._update_cookies(resp.headers)
                     raw = resp.read()
                     status = resp.status
@@ -431,7 +267,7 @@ class Site:
             headers["Cookie"] = cookie_hdr
         req = urllib.request.Request(token_url, data=data, headers=headers, method="POST")
         try:
-            with open_request(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 self._update_cookies(resp.headers)
                 tokens = json.loads(resp.read().decode("utf-8", "replace"))
                 if tokens.get("access_token"):
@@ -465,7 +301,7 @@ class Site:
             headers["Cookie"] = cookie_hdr
         req = urllib.request.Request(token_url, data=data, headers=headers, method="POST")
         try:
-            with open_request(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 self._update_cookies(resp.headers)
                 raw = resp.read()
                 try:
@@ -509,7 +345,7 @@ class Site:
                 headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
         req = urllib.request.Request(url, headers=headers)
         try:
-            with open_request(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.read(10 * 1024 * 1024) if resp.status == 200 else None
         except OSError:
             return None
@@ -554,7 +390,7 @@ class Site:
             headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
         req = urllib.request.Request(f"{SITE}/media/upload/", data=body, headers=headers, method="POST")
         try:
-            with open_request(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 self._update_cookies(resp.headers)
                 raw = resp.read()
                 try:
@@ -611,8 +447,9 @@ class Site:
         if cookie_hdr:
             headers["Cookie"] = cookie_hdr
         req = urllib.request.Request(otp_action, data=post_data, headers=headers, method="POST")
+        opener = urllib.request.build_opener(NoRedirectHandler)
         try:
-            with open_request(req, timeout=30, redirects=False) as resp:
+            with opener.open(req, timeout=30) as resp:
                 self._update_cookies(resp.headers)
                 status_code = resp.status
                 location = resp.headers.get("Location")
@@ -652,7 +489,7 @@ class Site:
                 if cookie_hdr:
                     get_headers["Cookie"] = cookie_hdr
                 get_req = urllib.request.Request(dest_url, headers=get_headers, method="GET")
-                with open_request(get_req, timeout=30, redirects=False) as resp:
+                with opener.open(get_req, timeout=30) as resp:
                     self._update_cookies(resp.headers)
                     status_code = resp.status
                     location = resp.headers.get("Location")
@@ -739,8 +576,9 @@ class Site:
             headers["Cookie"] = cookie_hdr
 
         req = urllib.request.Request(action_url, data=post_data, headers=headers, method="POST")
+        opener = urllib.request.build_opener(NoRedirectHandler)
         try:
-            with open_request(req, timeout=30, redirects=False) as resp:
+            with opener.open(req, timeout=30) as resp:
                 self._update_cookies(resp.headers)
                 status_code = resp.status
                 location = resp.headers.get("Location")
@@ -777,7 +615,7 @@ class Site:
                 if cookie_hdr:
                     get_headers["Cookie"] = cookie_hdr
                 get_req = urllib.request.Request(dest_url, headers=get_headers, method="GET")
-                with open_request(get_req, timeout=30, redirects=False) as resp:
+                with opener.open(get_req, timeout=30) as resp:
                     self._update_cookies(resp.headers)
                     status_code = resp.status
                     location = resp.headers.get("Location")
@@ -854,7 +692,7 @@ class Site:
                 req.add_header("Cookie", cookie_hdr)
 
             try:
-                with open_request(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=30) as resp:
                     self._update_cookies(resp.headers)
                     final_url = resp.geturl()
                     html_text = resp.read().decode("utf-8", "replace")
@@ -873,16 +711,6 @@ class Site:
                 action = html.unescape(parser.action) if parser.action else None
 
             if not action:
-                # The real sign-in page also loads a challenge-platform script. The check
-                # itself is the "Just a moment" page, which carries _cf_chl_opt.
-                if "Just a moment" in html_text or "_cf_chl_opt" in html_text:
-                    if _browser_http is None:
-                        return "RemiliaNET's sign-in was stopped by a Cloudflare check. This server is still on the old client"
-                    from remidex.passcheck import last_error
-                    why = last_error()
-                    if why:
-                        return f"RemiliaNET's sign-in was stopped by a Cloudflare check ({why})"
-                    return "RemiliaNET's sign-in was stopped by a Cloudflare check. Try again in a minute"
                 return "RemiliaNET's sign-in form didn't open. Try again in a minute"
             action = urllib.parse.urljoin(final_url, action)
             if not _is_oidc_url(action):
@@ -905,8 +733,10 @@ class Site:
                 post_headers["Cookie"] = cookie_hdr
 
             post_req = urllib.request.Request(action, data=post_data, headers=post_headers, method="POST")
+            opener = urllib.request.build_opener(NoRedirectHandler)
+
             try:
-                with open_request(post_req, timeout=30, redirects=False) as resp2:
+                with opener.open(post_req, timeout=30) as resp2:
                     self._update_cookies(resp2.headers)
                     page2_url = resp2.geturl()
                     page2_html = resp2.read().decode("utf-8", "replace")
@@ -939,7 +769,7 @@ class Site:
                     if cookie_hdr:
                         get_headers2["Cookie"] = cookie_hdr
                     get_req2 = urllib.request.Request(dest_url2, headers=get_headers2, method="GET")
-                    with open_request(get_req2, timeout=30, redirects=False) as resp2:
+                    with opener.open(get_req2, timeout=30) as resp2:
                         self._update_cookies(resp2.headers)
                         status2 = resp2.status
                         loc2 = resp2.headers.get("Location")
