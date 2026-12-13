@@ -149,12 +149,27 @@ def _urlopen_is_patched():
     return getattr(urllib.request.urlopen, "__module__", "") != "urllib.request"
 
 
+# Impersonation sets Chrome's User-Agent, client hints, and header order. Passing
+# the bot's own User-Agent leaves those hints saying Chrome while the User-Agent
+# says a script, which is enough for Cloudflare to challenge a datacenter address.
+_BROWSER_OWNED_HEADERS = {"user-agent", "accept-encoding", "connection", "host"}
+
+
+def _outbound_headers(request):
+    headers = {}
+    for key, value in request.header_items():
+        if key.lower() in _BROWSER_OWNED_HEADERS and not _urlopen_is_patched() and _browser_http is not None:
+            continue
+        headers[key] = value
+    return headers
+
+
 def open_request(request, timeout=30, redirects=True):
     """Fetches request.
 
     Cloudflare in front of RemiliaNET answers Python's own TLS fingerprint with a
     JavaScript challenge ("Just a moment..."), which has no sign-in form. A Chrome
-    fingerprint receives the real page. The bot's User-Agent is left as it is.
+    fingerprint receives the real page.
     """
     if _browser_http is None or _urlopen_is_patched():
         if redirects:
@@ -165,7 +180,7 @@ def open_request(request, timeout=30, redirects=True):
             request.get_method(),
             request.full_url,
             data=request.data,
-            headers={key: value for key, value in request.header_items()},
+            headers=_outbound_headers(request),
             timeout=timeout,
             allow_redirects=redirects,
             impersonate="chrome136",
@@ -209,7 +224,7 @@ def open_stream(request, timeout=30):
             request.get_method(),
             request.full_url,
             data=request.data,
-            headers={key: value for key, value in request.header_items()},
+            headers=_outbound_headers(request),
             timeout=timeout,
             allow_redirects=True,
             impersonate="chrome136",
@@ -841,6 +856,8 @@ class Site:
 
             if not action:
                 if "Just a moment" in html_text or "challenge-platform" in html_text:
+                    if _browser_http is None:
+                        return "RemiliaNET's sign-in was stopped by a Cloudflare check. This server is still on the old client"
                     return "RemiliaNET's sign-in was stopped by a Cloudflare check. Try again in a minute"
                 return "RemiliaNET's sign-in form didn't open. Try again in a minute"
             action = urllib.parse.urljoin(final_url, action)
