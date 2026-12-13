@@ -873,9 +873,15 @@ class Site:
                 action = html.unescape(parser.action) if parser.action else None
 
             if not action:
-                if "Just a moment" in html_text or "challenge-platform" in html_text:
+                # The real sign-in page also loads a challenge-platform script. The check
+                # itself is the "Just a moment" page, which carries _cf_chl_opt.
+                if "Just a moment" in html_text or "_cf_chl_opt" in html_text:
                     if _browser_http is None:
                         return "RemiliaNET's sign-in was stopped by a Cloudflare check. This server is still on the old client"
+                    from remidex.passcheck import last_error
+                    why = last_error()
+                    if why:
+                        return f"RemiliaNET's sign-in was stopped by a Cloudflare check ({why})"
                     return "RemiliaNET's sign-in was stopped by a Cloudflare check. Try again in a minute"
                 return "RemiliaNET's sign-in form didn't open. Try again in a minute"
             action = urllib.parse.urljoin(final_url, action)
