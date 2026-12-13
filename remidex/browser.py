@@ -24,6 +24,8 @@ except ImportError:
 from html.parser import HTMLParser
 from pathlib import Path
 
+from remidex.passcheck import is_challenge, through_chrome
+
 from remidex.core import (
     APP_DIR,
     COOKIES_FILE,
@@ -190,9 +192,25 @@ def open_request(request, timeout=30, redirects=True):
     headers = _HeaderBag(response.headers.multi_items())
     body = response.content or b""
     url = str(response.url)
+    if is_challenge(headers, body) and not _urlopen_is_patched():
+        cleared = _response_from_chrome(request, timeout, redirects)
+        if cleared is not None:
+            return cleared
     if response.status_code >= 400:
         raise urllib.error.HTTPError(url, response.status_code, "error", headers, io.BytesIO(body))
     return _BodyResponse(response.status_code, headers, body, url)
+
+
+def _response_from_chrome(request, timeout, redirects):
+    """The same request, done in Chrome, as a response open_request's callers already handle."""
+    got = through_chrome(request, timeout, redirects)
+    if got is None:
+        return None
+    status, pairs, body, url = got
+    headers = _HeaderBag(pairs)
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, "error", headers, io.BytesIO(body))
+    return _BodyResponse(status, headers, body, url)
 
 
 class _LineStream:

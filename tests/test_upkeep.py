@@ -77,13 +77,14 @@ order = [c[0] for c in pb.craft_candidates(lotus, True, settings, fallback=False
 ok(moss in order and all(pb.long_shot(pb.recipe_named(label)) for label in order[order.index(moss):]), f"the 1-in-40 Moss smash after every sure step ({order})")
 ok(pb.next_craft(lotus, True, settings, {})[0] != moss, "so the Green Beetles go to a sure step first")
 
-# ---- the bot's HTTP client: direct HTTP, no Chromium or Playwright
+# ---- the bot's HTTP client stays HTTP. Chrome is only for Cloudflare's browser check.
 from remidex import browser  # noqa: E402
 support.patch(COOKIES_FILE=tmp / "cookies.json")
 site = browser.Site()
-ok(hasattr(site, "api") and hasattr(site, "cookies"), "pure HTTP client session without browser")
+ok(hasattr(site, "api") and hasattr(site, "cookies"), "pure HTTP client session without a browser of its own")
 dockerfile = (support.ROOT / "Dockerfile").read_text().lower()
-ok("playwright" not in dockerfile and "chromium" not in dockerfile, "the server has no Playwright or Chromium")
+ok("playwright" in dockerfile and "xvfb" in dockerfile and "chromium" in dockerfile,
+   "the server has headed Chromium on a virtual display for Cloudflare's check")
 
 # ---- RemiDex's logo: the flower from RemiliaNET's own logo, whatever size the site draws that at (made-up logos)
 import xml.dom.minidom  # noqa: E402
