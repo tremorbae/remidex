@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RemiDex Companion</title>
+<style>
+  body { margin: 0; width: 290px; padding: 14px; font: 13px/1.4 ui-monospace, Menlo, monospace; background: #181a20; color: #e5e7eb; }
+  h1 { margin: 0 0 8px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 99px; background: #374151; }
+  .pill.ok { background: #14532d; color: #86efac; }
+  .pill.warn { background: #78350f; color: #fde68a; }
+  .row { margin: 6px 0; font-size: 12px; color: #9ca3af; }
+  .row strong { color: #f3f4f6; }
+  .btns { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+  button { padding: 8px 10px; border: 0; border-radius: 5px; cursor: pointer; font: 12px/1.1 ui-monospace, Menlo, monospace; background: #2b62b2; color: #fff; }
+  button.sec { background: #303440; color: #d1d5db; }
+  button.bad { background: #5a2323; color: #fecaca; }
+</style>
+</head>
+<body>
+  <h1>RemiDex Companion <span id="badge" class="pill">...</span></h1>
+  <div class="row">Account: <strong id="acct">Not paired</strong></div>
+  <div class="row">RemiliaNET tab: <strong id="tab">-</strong></div>
+  <div id="note" class="row"></div>
+  <div class="btns">
+    <button id="openDex">Open RemiDex</button>
+    <button id="openRemi" class="sec">Open www.remilia.net</button>
+    <button id="reconn" class="sec">Reconnect</button>
+    <button id="unpair" class="bad" hidden>Disconnect</button>
+  </div>
+<script src="popup.js"></script>
+</body>
+</html>

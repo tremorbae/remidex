@@ -17,11 +17,16 @@ REMIDEX_DATA is the server's disk. REMIDEX_HOSTS: the names the site answers to 
 at once (else worked out from the server's memory). REMIDEX_SIGN_INS: sign-ins at once.
 """
 
+import base64
+import collections
 import hashlib
+import hmac
 import http.client
 import http.cookies
+import io
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -31,6 +36,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -43,9 +50,10 @@ os.environ.pop("REMIDEX_HOME", None)  # (the website's own folder is DATA/site: 
 sys.path.insert(0, str(ROOT))
 import dashboard  # noqa: E402  (the website's logo and fonts, made as each dashboard makes them)
 import store  # noqa: E402
-from remidex import loop, recipes, social  # noqa: E402
+from remidex import loop, recipes, relay, social  # noqa: E402
 from remidex.core import editing, log, read_json, write_json  # noqa: E402
 from remidex.places import SHARED_DIR, USERS_DIR, homes  # noqa: E402
+from remidex.settings import BEETLE_SETTINGS, SOCIAL_SETTINGS  # noqa: E402
 
 PORT = int(os.environ.get("PORT") or 10000)
 HOSTS = {h.strip().lower() for h in (os.environ.get("REMIDEX_HOSTS") or "remidex.xyz,www.remidex.xyz,remidex.onrender.com").split(",") if h.strip()}
@@ -138,10 +146,12 @@ def ensure_invites_table():
                     handle TEXT PRIMARY KEY,
                     code TEXT,
                     claimed BOOLEAN DEFAULT FALSE,
+                    password_hash TEXT,
                     added_at TIMESTAMPTZ DEFAULT NOW()
                 )""")
                 cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS code TEXT")
                 cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS claimed BOOLEAN DEFAULT FALSE")
+                cur.execute("ALTER TABLE invites ADD COLUMN IF NOT EXISTS password_hash TEXT")
                 cur.execute("""CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
                     handle TEXT NOT NULL,
@@ -174,6 +184,8 @@ def collect_user_snapshot(home):
     snap = store.export_snapshot(db_path) if db_path.exists() else {}
     return {
         "cookies": read_json(home / "cookies.json"),
+        "auth": read_json(home / "auth.json"),
+        "companion": read_json(home / "companion.json"),
         "overrides": read_json(home / "overrides.json"),
         "state": read_json(home / "state.json"),
         "quests": read_json(home / "dashboard" / "quests.json"),
@@ -210,7 +222,8 @@ def apply_user_snapshot(home, data):
         return False
     restored = False
     home.mkdir(parents=True, exist_ok=True)
-    for name, rel in (("cookies", home / "cookies.json"), ("overrides", home / "overrides.json"),
+    for name, rel in (("cookies", home / "cookies.json"), ("auth", home / "auth.json"),
+                      ("companion", home / "companion.json"), ("overrides", home / "overrides.json"),
                       ("state", home / "state.json"), ("quests", home / "dashboard" / "quests.json"),
                       ("views", home / "dashboard" / "views.json"), ("social", home / "dashboard" / "social.json")):
         val = data.get(name)
@@ -411,6 +424,80 @@ def restore_all_from_db(retries=1):
         log(f"Website: restored {restored_users} user(s) and {len(db_sessions)} session(s) from Neon.")
 
 
+def _hash_password(password, salt=None):
+    """Hashes a RemiDex password with a per-user random salt via PBKDF2-HMAC-SHA256."""
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), 200_000).hex()
+    return f"pbkdf2_sha256$200000${salt}${dk}"
+
+
+def _verify_password(password, stored):
+    """Verifies a plaintext RemiDex password against a stored PBKDF2 hash in constant time."""
+    if not isinstance(password, str) or not isinstance(stored, str):
+        return False
+    parts = stored.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iters = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    if iters < 10_000 or iters > 1_000_000:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters).hex()
+    return hmac.compare_digest(dk, parts[3])
+
+
+def _stored_password_hash(handle):
+    """Returns a user's stored PBKDF2 hash from INVITE_DETAILS or users/<handle>/auth.json."""
+    name = str(handle or "").strip().lstrip("~").lower()
+    if not HANDLE.fullmatch(name):
+        return None
+    with _invites_lock:
+        h = (INVITE_DETAILS.get(name) or {}).get("password_hash")
+    if isinstance(h, str) and h.startswith("pbkdf2_sha256$"):
+        return h
+    disk = read_json(USERS_DIR / name / "auth.json").get("password_hash")
+    return disk if isinstance(disk, str) and disk.startswith("pbkdf2_sha256$") else None
+
+
+def _save_password_hash(handle, pw_hash):
+    """Persists pw_hash in invite cache, invites.json, user auth.json, and Neon invites."""
+    name = str(handle or "").strip().lstrip("~").lower()
+    if not HANDLE.fullmatch(name) or not pw_hash:
+        return
+    with _invites_lock:
+        _pending_invite_deletes.discard(name)
+        INVITES.add(name)
+        cur_info = INVITE_DETAILS.setdefault(name, {"code": None, "claimed": True})
+        cur_info["claimed"] = True
+        cur_info["password_hash"] = pw_hash
+        code = cur_info.get("code")
+    home = USERS_DIR / name
+    home.mkdir(parents=True, exist_ok=True)
+    write_json(home / "auth.json", {"password_hash": pw_hash})
+    save_invites_to_disk()
+    if DATABASE_URL:
+        with _db_lock:
+            db = db_connect()
+            if db:
+                try:
+                    with db.cursor() as cur:
+                        cur.execute("""INSERT INTO invites (handle, code, claimed, password_hash)
+                                       VALUES (%s, %s, TRUE, %s)
+                                       ON CONFLICT (handle) DO UPDATE SET claimed = TRUE, password_hash = EXCLUDED.password_hash""",
+                                    (name, code, pw_hash))
+                    db.commit()
+                except Exception as e:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    _reset_db()
+                    log(f"Website: couldn't save password for ~{name} to Neon ({type(e).__name__}: {e}).")
+
+
 def load_invites_from_disk():
     """All invited handles and details from DATA / invites.json (if present)."""
     if not INVITES_FILE.exists():
@@ -423,14 +510,16 @@ def load_invites_from_disk():
                 h = str(k).strip().lstrip("~").lower()
                 if not h:
                     continue
-                code, claimed = None, False
+                code, claimed, pw_hash = None, False, None
                 if isinstance(v, dict):
                     c = v.get("code")
                     code = str(c).strip().upper() if c else None
                     claimed = bool(v.get("claimed"))
+                    ph = v.get("password_hash")
+                    pw_hash = ph if isinstance(ph, str) and ph.startswith("pbkdf2_sha256$") else None
                 elif isinstance(v, str):
                     code = v.strip().upper() or None
-                details[h] = {"code": code, "claimed": claimed}
+                details[h] = {"code": code, "claimed": claimed, "password_hash": pw_hash}
             return details
     except Exception as e:
         log(f"Website: couldn't read invites from disk ({type(e).__name__}: {e}).")
@@ -443,7 +532,9 @@ def save_invites_to_disk():
         DATA.mkdir(parents=True, exist_ok=True)
         with _invites_lock:
             data = {h: {"code": (INVITE_DETAILS.get(h) or {}).get("code"),
-                        "claimed": bool((INVITE_DETAILS.get(h) or {}).get("claimed"))} for h in INVITES}
+                        "claimed": bool((INVITE_DETAILS.get(h) or {}).get("claimed")),
+                        **({"password_hash": INVITE_DETAILS[h]["password_hash"]}
+                           if (INVITE_DETAILS.get(h) or {}).get("password_hash") else {})} for h in INVITES}
         write_json(INVITES_FILE, data)
     except Exception as e:
         log(f"Website: couldn't save invites to disk ({type(e).__name__}: {e}).")
@@ -459,12 +550,13 @@ def load_invites_from_db():
             return None
         try:
             with db.cursor() as cur:
-                cur.execute("SELECT handle, code, COALESCE(claimed, FALSE) FROM invites")
+                cur.execute("SELECT handle, code, COALESCE(claimed, FALSE), password_hash FROM invites")
                 details = {}
                 for row in cur.fetchall():
                     h = row[0].strip().lstrip("~").lower()
                     code = row[1].strip().upper() if row[1] else None
-                    details[h] = {"code": code, "claimed": bool(row[2])}
+                    pw_hash = row[3] if len(row) > 3 and isinstance(row[3], str) and row[3].startswith("pbkdf2_sha256$") else None
+                    details[h] = {"code": code, "claimed": bool(row[2]), "password_hash": pw_hash}
             db.commit()
             return details
         except Exception as e:
@@ -521,6 +613,7 @@ def refresh_invites():
                     combined[h] = {
                         "code": (info or {}).get("code"),
                         "claimed": bool((info or {}).get("claimed") or (combined.get(h) or {}).get("claimed")),
+                        "password_hash": (info or {}).get("password_hash") or (combined.get(h) or {}).get("password_hash"),
                     }
         else:
             for h in INVITES:
@@ -603,7 +696,8 @@ def generate_invite_code(handle):
         if old_code and old_code.upper() in INVITE_CODES:
             del INVITE_CODES[old_code.upper()]
         claimed = is_admin(name) or (USERS_DIR / name).exists()
-        INVITE_DETAILS[name] = {"code": code, "claimed": claimed}
+        prev_pw = (INVITE_DETAILS.get(name) or {}).get("password_hash")
+        INVITE_DETAILS[name] = {"code": code, "claimed": claimed, "password_hash": prev_pw}
         INVITE_CODES[code.upper()] = name
     save_invites_to_disk()
     if DATABASE_URL:
@@ -1122,6 +1216,8 @@ class Scheduler(threading.Thread):
                     break
                 if home in self.rounds or home in self.held or not invited(home.name):  # (not invited: no rounds)
                     continue
+                if relay_hub.url and not relay_hub.can_run(home.name):
+                    continue  # browser companion offline or paused on Cloudflare check
                 always_on = loop.load_settings(home / "overrides.json").get("always_on")
                 look_file = home / "dashboard_open.json"
                 if not always_on and look_file.exists() and not loop.someone_looking(look_file):
@@ -1163,13 +1259,257 @@ class SignIn:
         self.home.mkdir(parents=True)
 
 
-sessions, desks, scheduler = None, Desks(), None
+_companion_lock = threading.Lock()
+_companion_index = {}  # sha256(token) -> handle
+
+
+def _companion_token_for(home, rotate=False):
+    """Returns home's persistent companion token, generating or rotating one on disk."""
+    path = home / "companion.json"
+    with _companion_lock:
+        saved = {} if rotate else read_json(path)
+        tok = saved.get("token") if isinstance(saved, dict) else None
+        if not (isinstance(tok, str) and len(tok) >= 24):
+            tok = secrets.token_urlsafe(32)
+            write_json(path, {"token": tok, "at": time.time()})
+        key = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+        for k, v in list(_companion_index.items()):
+            if v == home.name and k != key:
+                _companion_index.pop(k, None)
+        _companion_index[key] = home.name
+        return tok
+
+
+def _resolve_companion_token(token):
+    """Resolves a companion bearer token to home Path if valid and invited, else None."""
+    if not isinstance(token, str) or len(token) < 24 or len(token) > 128:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _companion_lock:
+        handle = _companion_index.get(digest)
+    if handle is None:
+        for h_dir in homes():
+            saved = read_json(h_dir / "companion.json")
+            tok = saved.get("token") if isinstance(saved, dict) else None
+            if isinstance(tok, str):
+                d = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+                with _companion_lock:
+                    _companion_index[d] = h_dir.name
+                if hmac.compare_digest(d, digest):
+                    handle = h_dir.name
+    if not (handle and HANDLE.fullmatch(handle) and invited(handle)):
+        return None
+    home = USERS_DIR / handle
+    if not home.is_dir():
+        restore_user_from_db(handle)
+    return home if home.is_dir() else None
+
+
+class RelayHub:
+    """In-memory broker routing internal HTTP calls from dashboards/bots to connected browser extensions."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.streams = {}  # handle -> {stream_id: queue.Queue}
+        self.status_by_handle = {}  # handle -> {"seen_at", "tab_open", "cf_blocked", "remilia_handle"}
+        self.pending = {}  # call_id -> {"handle": str, "event": threading.Event, "result": dict|None}
+        self.secret = secrets.token_urlsafe(24)
+        self.server = None
+        self.url = ""
+
+    def start(self):
+        with self.lock:
+            if self.server is not None:
+                return self.url
+            hub = self
+
+            class LoopbackHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def _authorized(self):
+                    auth = self.headers.get("Authorization") or ""
+                    return auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], hub.secret)
+
+                def _answer(self, code, payload):
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self):
+                    if not self._authorized():
+                        return self._answer(403, {"error": "forbidden"})
+                    if self.path.startswith("/status"):
+                        raw_q = self.path.split("?", 1)[1] if "?" in self.path else ""
+                        handle = ""
+                        for pair in raw_q.split("&"):
+                            k, _, v = pair.partition("=")
+                            if k == "handle":
+                                handle = urllib.parse.unquote_plus(v).strip().lower()
+                        return self._answer(200, hub.status(handle))
+                    return self._answer(404, {"error": "not found"})
+
+                def do_POST(self):
+                    if not self._authorized():
+                        return self._answer(403, {"error": "forbidden"})
+                    if self.path != "/call":
+                        return self._answer(404, {"error": "not found"})
+                    try:
+                        n = int(self.headers.get("Content-Length") or 0)
+                        req = json.loads(self.rfile.read(min(max(n, 0), 16 * 1024 * 1024)) or b"{}")
+                    except ValueError:
+                        return self._answer(400, {"error": "bad json"})
+                    res = hub.call(req)
+                    return self._answer(int(res.get("status") or 200) if res.get("error") == "companion_offline" else 200, res)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.server = srv
+            self.url = f"http://127.0.0.1:{srv.server_address[1]}"
+            os.environ["REMIDEX_RELAY_URL"] = self.url
+            os.environ["REMIDEX_RELAY_SECRET"] = self.secret
+            return self.url
+
+    def stop(self):
+        with self.lock:
+            srv, self.server, self.url = self.server, None, ""
+        if srv:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+
+    def register(self, handle):
+        sid = secrets.token_hex(8)
+        q = queue.Queue(maxsize=64)
+        with self.lock:
+            self.streams.setdefault(handle, {})[sid] = q
+            st = self.status_by_handle.setdefault(handle, {})
+            st["seen_at"] = time.time()
+        return sid, q
+
+    def unregister(self, handle, sid):
+        with self.lock:
+            bucket = self.streams.get(handle)
+            if bucket:
+                bucket.pop(sid, None)
+                if not bucket:
+                    self.streams.pop(handle, None)
+
+    def hello(self, handle, info):
+        with self.lock:
+            st = self.status_by_handle.setdefault(handle, {})
+            st["seen_at"] = time.time()
+            if isinstance(info.get("tab_open"), bool):
+                st["tab_open"] = info["tab_open"]
+            if isinstance(info.get("cf_blocked"), bool):
+                st["cf_blocked"] = info["cf_blocked"]
+            if isinstance(info.get("remilia_handle"), str):
+                st["remilia_handle"] = info["remilia_handle"].strip().lstrip("~").lower() or None
+
+    def is_connected(self, handle):
+        with self.lock:
+            return bool(self.streams.get(handle))
+
+    def can_run(self, handle):
+        with self.lock:
+            if not self.streams.get(handle):
+                return False
+            st = self.status_by_handle.get(handle) or {}
+            return not st.get("cf_blocked")
+
+    def status(self, handle):
+        with self.lock:
+            st = dict(self.status_by_handle.get(handle) or {})
+            conn = bool(self.streams.get(handle))
+        return {
+            "companion_mode": bool(self.url),
+            "connected": conn,
+            "tab_open": bool(st.get("tab_open")) if conn else False,
+            "cf_blocked": bool(st.get("cf_blocked")),
+            "remilia_handle": st.get("remilia_handle"),
+            "seen_at": st.get("seen_at"),
+        }
+
+    def call(self, req):
+        handle = str(req.get("handle") or "").strip().lower()
+        timeout = min(max(float(req.get("timeout") or 30), 1.0), 60.0)
+        with self.lock:
+            bucket = list((self.streams.get(handle) or {}).values())
+        if not bucket:
+            return {"status": 503, "error": "companion_offline"}
+        call_id = secrets.token_hex(12)
+        ev = threading.Event()
+        with self.lock:
+            self.pending[call_id] = {"handle": handle, "event": ev, "result": None}
+        job = {
+            "id": call_id,
+            "method": req.get("method") or "GET",
+            "url": req.get("url") or "",
+            "headers": req.get("headers") or {},
+            "body": req.get("body"),
+            "body_b64": req.get("body_b64"),
+        }
+        delivered = False
+        for q in bucket:
+            try:
+                q.put_nowait(job)
+                delivered = True
+                break
+            except queue.Full:
+                continue
+        if not delivered:
+            with self.lock:
+                self.pending.pop(call_id, None)
+            return {"status": 503, "error": "companion_busy"}
+        if not ev.wait(timeout):
+            with self.lock:
+                self.pending.pop(call_id, None)
+            return {"status": 504, "error": "companion_timeout"}
+        with self.lock:
+            entry = self.pending.pop(call_id, None) or {}
+        return entry.get("result") or {"status": 502, "error": "empty_reply"}
+
+    def reply(self, handle, data):
+        call_id = str(data.get("id") or "")
+        with self.lock:
+            entry = self.pending.get(call_id)
+            if not entry or entry["handle"] != handle:
+                return False
+            st = int(data.get("status") or 0)
+            hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+            txt = data.get("text") if isinstance(data.get("text"), str) else None
+            b64 = data.get("body_b64") if isinstance(data.get("body_b64"), str) else None
+            cf = bool(data.get("cf_challenge")) or (txt is not None and relay.has_cf_challenge(st, hdrs, txt))
+            info = self.status_by_handle.setdefault(handle, {})
+            info["seen_at"] = time.time()
+            info["cf_blocked"] = cf
+            entry["result"] = {
+                "status": st,
+                "headers": hdrs,
+                "text": txt,
+                "body_b64": b64,
+                "cf_challenge": cf,
+                "error": data.get("error"),
+            }
+            entry["event"].set()
+            return True
+
+
+sessions, desks, scheduler, relay_hub = None, Desks(), None, RelayHub()
 signins, signins_lock, started_from = {}, threading.Lock(), {}  # pending token -> SignIn; address -> [when each sign-in started]
 
 
 def signed_in(home):
     """Whether home's bot has a RemiliaNET sign-in that works (as far as it knows)."""
-    return home is not None and (home / "cookies.json").exists() and not read_json(home / "state.json").get("needs_login")
+    if home is None or read_json(home / "state.json").get("needs_login"):
+        return False
+    return bool(relay_hub.url) or relay.active() or (home / "cookies.json").exists()
 
 
 def welcome(run, handle):
@@ -1230,6 +1570,22 @@ def housekeeping():
 def sign_in_page():
     """The sign-in page (signin.html)."""
     return (ROOT / "signin.html").read_bytes()
+
+
+_feed_deque = collections.deque(maxlen=social.FEED_SHOWN)
+
+
+def _companion_zip_bytes():
+    """Packages extension/ into a fresh zip archive in memory for GET /companion.zip."""
+    ext_dir = ROOT / "extension"
+    if not ext_dir.is_dir():
+        return None
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(ext_dir.rglob("*")):
+            if f.is_file() and f.name != ".DS_Store":
+                zf.write(f, Path("remidex-companion") / f.relative_to(ext_dir))
+    return buf.getvalue()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1325,17 +1681,47 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.route()
 
+    def _bearer_companion(self):
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            return None
+        return _resolve_companion_token(auth[7:].strip())
+
     def route(self):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":  # (the host's own check: nothing in it)
             return self.answer(200, b"ok")
         if not self.our_host():
             return self.answer(403, b"Forbidden")
-        if self.command in ("POST", "DELETE") and not self.our_origin():
+        origin = (self.headers.get("Origin") or "").lower()
+        comp_home = self._bearer_companion() if path.startswith("/api/companion/") else None
+        ext_origin = origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")
+        companion_bearer_post = path.startswith("/api/companion/") and comp_home is not None and (not origin or ext_origin or self.our_origin())
+        if self.command in ("POST", "DELETE") and not (self.our_origin() or companion_bearer_post):
             return self.answer(403, b"Forbidden")
+        if path in ("/companion.zip", "/extension.zip") and self.command in ("GET", "HEAD"):
+            archive = _companion_zip_bytes()
+            if not archive:
+                return self.answer(404, b"Extension not found")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="remidex-companion.zip"')
+            self.send_header("Content-Length", str(len(archive)))
+            self.send_header("Cache-Control", "no-store")
+            for name, value in HEADERS:
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(archive)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
         token, home = self.session()
         if path in ("/logo.svg", "/icon.svg", "/favicon.ico") or path.startswith("/public/"):
             return self.asset(path)
+        if path.startswith("/api/companion/"):
+            return self.companion_api(path, comp_home or home, by_bearer=comp_home is not None)
         if path == "/sign-in":
             return self.go_to("/") if signed_in(home) else self.answer(200, sign_in_page(), "text/html; charset=utf-8")
         if path == "/api/invited" and self.command == "POST":
@@ -1383,7 +1769,8 @@ class Handler(BaseHTTPRequestHandler):
                 known_handle = home.name if home is not None and invited(home.name) else None
                 return self.answer_json({
                     "signed_in": signed_in(home), "running": False, "step": None, "error": None, "attempt": None,
-                    "handle": known_handle, "needs_code": known_handle is None and not invited("*"), "hue": 204,
+                    "handle": known_handle, "has_password": bool(_stored_password_hash(known_handle)) if known_handle else False,
+                    "needs_code": known_handle is None and not invited("*"), "hue": 204,
                 })
             status, said = self.ask_desk(run.home, "GET", "/api/sign-in")
             if status != 200:
@@ -1497,6 +1884,8 @@ class Handler(BaseHTTPRequestHandler):
                 asked = json.loads(body or b"{}")
             except ValueError:
                 asked = {}
+            if isinstance(asked, dict) and (asked.get("mode") == "password" or "email" not in asked):
+                return self._sign_in_password(asked, home)
             target_handle = str(asked.get("handle") or "").strip().lstrip("~").lower() if isinstance(asked, dict) else ""
             provided_code = str(asked.get("code") or "").strip().upper() if isinstance(asked, dict) else ""
             authed_home = home is not None and invited(home.name) and (not target_handle or target_handle == home.name)
@@ -1535,6 +1924,226 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(503, b"Try again in a minute")
         return self.answer_json(said, status, cookies=[self.cookie(PENDING, pending, SIGN_IN_KEPT)])
 
+    def _finish_password_login(self, handle, new_pw=None):
+        """Creates or wakes home after verifying RemiDex password/invite and issues a session cookie."""
+        name = str(handle or "").strip().lstrip("~").lower()
+        if not HANDLE.fullmatch(name):
+            return self.answer_json({"signed_in": False, "error": "Invalid RemiliaNET handle"}, status=400)
+        home = USERS_DIR / name
+        scheduler.hold(home)
+        try:
+            new = not home.exists()
+            home.mkdir(parents=True, exist_ok=True)
+            if new and not (home / "overrides.json").exists():
+                write_json(home / "overrides.json", {
+                    "beetleboy": dict.fromkeys(BEETLE_SETTINGS, False),
+                    "social": dict.fromkeys(SOCIAL_SETTINGS, False),
+                    "crafting": {"junk_cubes": False, "tin_hammer": False},
+                })
+            with editing(home / "state.json"):
+                st = read_json(home / "state.json")
+                st["handle"] = name
+                st.pop("needs_login", None)
+                st.pop("rest_until", None)
+                write_json(home / "state.json", st)
+            if new_pw:
+                _save_password_hash(name, _hash_password(new_pw))
+            _companion_token_for(home)
+        finally:
+            scheduler.hold(home, False)
+        threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
+        token = sessions.new(name)
+        log(f"Website: ~{name} signed in via RemiDex password{' (setup)' if new_pw else ''}.")
+        return self.answer_json(
+            {"signed_in": True, "handle": name},
+            cookies=[self.cookie(COOKIE, token, SESSION_FOR), self.cookie(PENDING, "", 0)],
+        )
+
+    def _claim_invite_for(self, target_handle, provided_code):
+        """Claims a placeholder/handle invite code on password setup using the same anti-hijack rules as OIDC."""
+        save_disk = False
+        db_claim = None
+        with _invites_lock:
+            open_invites = "*" in INVITES
+            if open_invites:
+                return target_handle or "guest", None
+            code_target = INVITE_CODES.get(provided_code) if provided_code else None
+            if not code_target:
+                if target_handle and target_handle in INVITES and not ((INVITE_DETAILS.get(target_handle) or {}).get("code")):
+                    return target_handle, None
+                return None, "Valid invite code required to create your RemiDex password"
+            info = INVITE_DETAILS.get(code_target) or {}
+            chosen = target_handle or code_target
+            if not HANDLE.fullmatch(chosen):
+                return None, "Valid RemiliaNET handle required"
+            if code_target == chosen:
+                INVITE_DETAILS[chosen]["claimed"] = True
+                save_disk = True
+            else:
+                if is_admin(code_target) or info.get("claimed") or (USERS_DIR / code_target).exists():
+                    return None, "Valid invite code required for this account"
+                if chosen in INVITES:
+                    return chosen, None
+                keep_placeholder = code_target in env_invites()
+                _pending_invite_deletes.discard(chosen)
+                INVITES.add(chosen)
+                INVITE_DETAILS[chosen] = {"code": provided_code, "claimed": True}
+                INVITE_CODES[provided_code] = chosen
+                if keep_placeholder:
+                    INVITE_DETAILS[code_target] = {"code": None, "claimed": False}
+                else:
+                    INVITES.discard(code_target)
+                    INVITE_DETAILS.pop(code_target, None)
+                save_disk = True
+                db_claim = (chosen, code_target, provided_code, keep_placeholder)
+        if save_disk:
+            save_invites_to_disk()
+        if db_claim and DATABASE_URL:
+            c_chosen, c_target, c_code, c_keep = db_claim
+            with _db_lock:
+                db = db_connect()
+                if db:
+                    try:
+                        with db.cursor() as cur:
+                            if not c_keep:
+                                cur.execute("DELETE FROM invites WHERE handle = %s", (c_target,))
+                            else:
+                                cur.execute("UPDATE invites SET code = NULL, claimed = FALSE WHERE handle = %s", (c_target,))
+                            cur.execute("""INSERT INTO invites (handle, code, claimed)
+                                           VALUES (%s, %s, TRUE)
+                                           ON CONFLICT (handle) DO UPDATE SET code = EXCLUDED.code, claimed = TRUE""",
+                                        (c_chosen, c_code))
+                        db.commit()
+                    except Exception:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                        _reset_db()
+        return chosen, None
+
+    def _sign_in_password(self, asked, home):
+        """POST /api/sign-in with RemiDex password (+ optional invite code for first-time setup)."""
+        address = self.address()
+        with signins_lock:
+            recent = [t for t in started_from.get(address, []) if time.time() - t < SIGN_INS_PER_ADDRESS[1]]
+            if len(recent) >= 12:
+                return self.answer_json({"signed_in": False, "error": "Too many sign-in attempts. Try again in a few minutes"}, status=429)
+            started_from[address] = recent + [time.time()]
+
+        password = asked.get("password")
+        target_handle = str(asked.get("handle") or "").strip().lstrip("~").lower()
+        provided_code = str(asked.get("code") or "").strip().upper()
+        if not isinstance(password, str) or not (1 <= len(password) <= 256):
+            return self.answer_json({"signed_in": False, "error": "Enter your RemiDex password"}, status=400)
+
+        # Authenticated session setting/confirming password OR first-time invite code claim:
+        authed_home = home is not None and invited(home.name) and (not target_handle or target_handle == home.name)
+        if authed_home:
+            target_handle = home.name
+        stored = _stored_password_hash(target_handle) if target_handle else None
+
+        if stored and not provided_code:
+            if not invited(target_handle):
+                return self.answer_json({"signed_in": False, "error": "RemiDex is invite-only right now"}, status=403)
+            if not _verify_password(password, stored):
+                return self.answer_json({"signed_in": False, "error": "Incorrect handle or RemiDex password"}, status=403)
+            return self._finish_password_login(target_handle)
+
+        # Setting a password for the first time (or resetting via valid invite code)
+        if len(password) < 8:
+            return self.answer_json({"signed_in": False, "error": "Choose a RemiDex password at least 8 characters long"}, status=400)
+        if authed_home and not stored:
+            return self._finish_password_login(target_handle, new_pw=password)
+        if provided_code or "*" in INVITES:
+            chosen, err = self._claim_invite_for(target_handle, provided_code)
+            if err:
+                return self.answer_json({"signed_in": False, "error": err}, status=403)
+            if stored and not _verify_password(password, stored):
+                # Allow reset only if they explicitly provided their matching permanent invite code
+                with _invites_lock:
+                    expected_code = ((INVITE_DETAILS.get(chosen) or {}).get("code") or "").strip().upper()
+                if not (provided_code and expected_code and provided_code == expected_code):
+                    return self.answer_json({"signed_in": False, "error": "Incorrect password"}, status=403)
+            return self._finish_password_login(chosen, new_pw=password)
+
+        if target_handle and invited(target_handle):
+            return self.answer_json({"signed_in": False, "error": "First time? Enter your invite code to set a RemiDex password"}, status=403)
+        return self.answer_json({"signed_in": False, "error": "Valid invite code required to sign in"}, status=403)
+
+    def companion_api(self, path, home, by_bearer=False):
+        """Companion browser extension endpoints: /api/companion/token, status, password, stream, reply, hello, feed."""
+        if home is None:
+            return self.answer(401, b"Sign in first")
+        if path == "/api/companion/token":
+            if self.command == "GET":
+                tok = _companion_token_for(home)
+                return self.answer_json({"handle": home.name, "token": tok, "status": relay_hub.status(home.name)})
+            if self.command == "POST" and not by_bearer:
+                tok = _companion_token_for(home, rotate=True)
+                threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
+                return self.answer_json({"handle": home.name, "token": tok, "status": relay_hub.status(home.name)})
+            return self.answer(405, b"Not allowed")
+        if path == "/api/companion/status" and self.command == "GET":
+            return self.answer_json(relay_hub.status(home.name))
+        if path == "/api/companion/password" and self.command == "POST" and not by_bearer:
+            try:
+                asked = json.loads(self.body() or b"{}")
+            except ValueError:
+                asked = {}
+            pw = (asked or {}).get("password") if isinstance(asked, dict) else None
+            if not isinstance(pw, str) or not (8 <= len(pw) <= 256):
+                return self.answer_json({"error": "Password must be at least 8 characters"}, status=400)
+            _save_password_hash(home.name, _hash_password(pw))
+            threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
+            return self.answer_json({"ok": True})
+        if path == "/api/companion/stream" and self.command == "GET":
+            sid, q = relay_hub.register(home.name)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            for name, value in HEADERS:
+                self.send_header(name, value)
+            self.end_headers()
+            try:
+                hello = json.dumps({"handle": home.name, "sid": sid}).encode("utf-8")
+                self.wfile.write(b"event: hello\ndata: " + hello + b"\n\n")
+                self.wfile.flush()
+                while True:
+                    try:
+                        job = q.get(timeout=15)
+                        payload = json.dumps(job).encode("utf-8")
+                        self.wfile.write(b"event: call\ndata: " + payload + b"\n\n")
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                relay_hub.unregister(home.name, sid)
+            return
+        if self.command != "POST":
+            return self.answer(405, b"Not allowed")
+        raw = self.body(most=16 * 1024 * 1024 if path == "/api/companion/reply" else 256_000)
+        try:
+            asked = json.loads(raw or b"{}")
+        except ValueError:
+            return self.answer_json({"error": "bad json"}, status=400)
+        if not isinstance(asked, dict):
+            return self.answer_json({"error": "bad payload"}, status=400)
+        if path == "/api/companion/reply":
+            ok = relay_hub.reply(home.name, asked)
+            return self.answer_json({"ok": ok})
+        if path == "/api/companion/hello":
+            relay_hub.hello(home.name, asked)
+            return self.answer_json({"ok": True, "status": relay_hub.status(home.name)})
+        if path == "/api/companion/feed":
+            events = [e for e in (asked.get("events") or []) if isinstance(e, dict)][:100]
+            if events:
+                social.share_feed(events, time.time(), _feed_deque)
+            return self.answer_json({"ok": True, "count": len(events)})
+        return self.answer(404, b"Not found")
+
     def check_invite(self):
         """POST /api/invited {"code"} or {"handle"}: validates code and returns associated handle."""
         try:
@@ -1548,21 +2157,22 @@ class Handler(BaseHTTPRequestHandler):
         h = str(asked.get("handle") or "").strip().lstrip("~").lower()
 
         if "*" in INVITES:
-            return self.answer_json({"invited": True, "handle": h or "guest"})
+            chosen = h or "guest"
+            return self.answer_json({"invited": True, "handle": chosen, "has_password": bool(_stored_password_hash(chosen))})
 
         # Code provided (primary flow from sign-in page):
         if code:
             with _invites_lock:
                 target = INVITE_CODES.get(code)
             if target and invited(target):
-                return self.answer_json({"invited": True, "handle": target})
+                return self.answer_json({"invited": True, "handle": target, "has_password": bool(_stored_password_hash(target))})
             return self.answer_json({"invited": False, "error": "Invalid invite code. Check with your admin."})
 
-        # Handle provided (fallback or test flow):
+        # Handle provided (fallback or returning password login):
         if h:
             if not invited(h):
                 return self.answer_json({"invited": False, "error": f"RemiDex is invite-only right now, and ~{h} isn't on the list."})
-            return self.answer_json({"invited": True, "handle": h})
+            return self.answer_json({"invited": True, "handle": h, "has_password": bool(_stored_password_hash(h))})
 
         return self.answer_json({"invited": False, "error": "Enter your invite code"})
 
@@ -1832,6 +2442,7 @@ def main():
     drop_root()
     for folder in (DATA, USERS_DIR, SHARED_DIR, SIGNING_IN_DIR):
         folder.mkdir(parents=True, exist_ok=True)
+    relay_hub.start()
     ensure_invites_table()  # make sure Neon tables exist (invites, sessions, user_state, shared_state)
     restore_all_from_db(retries=3)  # restore ephemeral disk state from Neon before seeding so Neon stats aren't overwritten
     add_seed()
@@ -1840,7 +2451,8 @@ def main():
     scheduler = Scheduler(rounds_most())
     scheduler.start()
     refresh_invites()  # load invites from Neon + disk + env var
-    threading.Thread(target=social.watch_feed, daemon=True).start()
+    if os.environ.get("REMIDEX_DIRECT_FEED") == "1" or not relay_hub.url:
+        threading.Thread(target=social.watch_feed, daemon=True).start()
     threading.Thread(target=housekeeping, daemon=True).start()
     threading.Thread(target=_invite_refresh_loop, daemon=True).start()  # keep Neon invites fresh
     threading.Thread(target=warm_art_cache, daemon=True).start()  # pre-fetch catalog item icons
@@ -1854,6 +2466,7 @@ def main():
         leaving.set()
         scheduler.stop_all()
         desks.stop_all()
+        relay_hub.stop()
         if sessions:
             sessions.sync_all_to_db()
         for home in homes():

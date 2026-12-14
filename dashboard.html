@@ -1096,11 +1096,45 @@ function render(full = true) {
   if (!data) return;
   if (data.needs_login) { location.replace("/sign-in"); return; }  // signed out: the sign-in page (back here once signed in)
   const running = data.jobs.bot;
-  $("dot").className = "status " + (data.needs_login ? "bad" : running ? "ok" : "warn");
-  $("dot").title = botTip();
-  $("handle").replaceChildren(...(data.handle ? [...tildeName(data.handle), data.needs_login ? " · signed out" : running ? "" : " · stopped"] : ["–"]));
-  $("banner").style.display = running ? "none" : "block";
-  $("banner").textContent = "RemiDex's server is starting up. Your bot carries on in a minute.";
+  const comp = data.companion && data.companion.companion_mode ? data.companion : null;
+  const dotState = data.needs_login ? "bad" : (comp && (comp.cf_blocked || !comp.connected)) ? "warn" : running ? "ok" : "warn";
+  $("dot").className = "status " + dotState;
+  $("dot").title = comp && comp.cf_blocked
+    ? "Cloudflare check needed in Chrome — open www.remilia.net"
+    : comp && !comp.connected
+      ? "RemiDex Chrome Extension offline"
+      : botTip();
+  const suffix = data.needs_login ? " · signed out"
+    : comp && comp.cf_blocked ? " · cf check"
+    : comp && !comp.connected ? " · ext offline"
+    : running ? "" : " · stopped";
+  $("handle").replaceChildren(...(data.handle ? [...tildeName(data.handle), suffix] : ["–"]));
+  const banner = $("banner");
+  if (comp && comp.cf_blocked) {
+    banner.style.display = "block";
+    banner.replaceChildren(
+      "RemiliaNET needs a quick Cloudflare check in Chrome — open ",
+      el("a", {href: "https://www.remilia.net", target: "_blank", rel: "noopener noreferrer", textContent: "www.remilia.net", style: "color:inherit;text-decoration:underline;font-weight:bold"}),
+      " and refresh."
+    );
+  } else if (comp && !comp.connected) {
+    banner.style.display = "block";
+    banner.replaceChildren(
+      "Install & connect the RemiDex Chrome Extension to run your bot — ",
+      el("a", {href: "/companion.zip", textContent: "Download Chrome Extension (.zip)", style: "color:inherit;text-decoration:underline;font-weight:bold"}),
+      ", then load unpacked in Chrome and open www.remilia.net."
+    );
+  } else if (comp && !comp.tab_open && !running) {
+    banner.style.display = "block";
+    banner.replaceChildren(
+      "RemiDex Chrome Extension is connected, but no ",
+      el("a", {href: "https://www.remilia.net", target: "_blank", rel: "noopener noreferrer", textContent: "www.remilia.net", style: "color:inherit;text-decoration:underline;font-weight:bold"}),
+      " tab is open in Chrome yet."
+    );
+  } else {
+    banner.style.display = running ? "none" : "block";
+    banner.textContent = "RemiDex's server is starting up. Your bot carries on in a minute.";
+  }
 
   $("foot").textContent = data.handle ? `@${data.handle}` : "";
   const p = data.pokes, st = data.settings;
@@ -1616,10 +1650,66 @@ function profileButtons(p) {  // Edit profile, Backup/Restore, and Sign out: alw
     restore.disabled = false;
   };
   restore.onclick = () => pick.click();
+  const compExtras = [];
+  if (data && data.companion && data.companion.companion_mode) {
+    const pwMsg = el("div", {className: "pd-msg", style: "display:none"});
+    const pwInp = el("input", {type: "password", placeholder: "New password (min 8 chars)", autocomplete: "new-password", style: "flex:1;min-width:140px;padding:6px 8px;border:1px solid var(--line,#888);border-radius:4px;font:inherit"});
+    const pwSave = el("button", {type: "button", className: "makebtn", textContent: "SAVE"});
+    const pwCancel = el("button", {type: "button", className: "makebtn plain", textContent: "CANCEL"});
+    const pwBox = el("div", {style: "display:none;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px"}, pwInp, pwSave, pwCancel);
+    const pwBtn = el("button", {type: "button", className: "makebtn plain", textContent: "🔑 SET PASSWORD", title: "Set or change your RemiDex dashboard password"});
+    pwBtn.onclick = () => {
+      const open = pwBox.style.display === "none";
+      pwBox.style.display = open ? "flex" : "none";
+      pwMsg.style.display = "none";
+      if (open) pwInp.focus();
+    };
+    pwCancel.onclick = () => { pwBox.style.display = "none"; pwInp.value = ""; };
+    pwInp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); pwSave.click(); } };
+    pwSave.onclick = async () => {
+      const val = pwInp.value;
+      if (val.length < 8) { pwMsg.style.display = ""; pwMsg.className = "pd-msg bad"; pwMsg.textContent = "Password must be at least 8 characters."; pwInp.focus(); return; }
+      pwSave.disabled = true; pwMsg.style.display = ""; pwMsg.className = "pd-msg wait"; pwMsg.textContent = "Saving password…";
+      try {
+        const res = await fetch("/api/companion/password", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({password: val})});
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+        pwBox.style.display = "none"; pwInp.value = "";
+        pwMsg.className = "pd-msg ok"; pwMsg.textContent = "✓ RemiDex password updated.";
+      } catch (err) {
+        pwMsg.className = "pd-msg bad"; pwMsg.textContent = err.message || "Could not update password.";
+      } finally { pwSave.disabled = false; }
+    };
+    const extBtn = el("button", {type: "button", className: "makebtn plain", textContent: "🧩 EXTENSION (.ZIP)", title: "Download the RemiDex Chrome Extension (.zip)"});
+    extBtn.onclick = () => { location.href = "/companion.zip"; };
+    const repairBtn = el("button", {type: "button", className: "makebtn plain", textContent: "↻ RE-PAIR TOKEN", title: "Rotate your Companion token and sync with the Chrome Extension"});
+    repairBtn.onclick = async () => {
+      repairBtn.disabled = true; pwMsg.style.display = ""; pwMsg.className = "pd-msg wait"; pwMsg.textContent = "Rotating Companion token…";
+      try {
+        const res = await fetch("/api/companion/token", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || !body.token) throw new Error(body.error || `HTTP ${res.status}`);
+        window.postMessage({type: "REMIDEX_REQUEST_SYNC"}, location.origin);
+        let copied = false;
+        try { if (navigator.clipboard) { await navigator.clipboard.writeText(body.token); copied = true; } } catch {}
+        pwMsg.className = "pd-msg ok";
+        pwMsg.textContent = `✓ New token ready & synced${copied ? " (copied to clipboard)" : ""}: ${body.token.slice(0, 8)}…`;
+      } catch (err) {
+        pwMsg.className = "pd-msg bad"; pwMsg.textContent = err.message || "Could not rotate token.";
+      } finally { repairBtn.disabled = false; }
+    };
+    const c = data.companion;
+    const cState = c.cf_blocked ? "⚠ Cloudflare check needed on www.remilia.net"
+      : !c.connected ? "○ Extension offline"
+      : c.tab_open ? `● Extension connected${c.remilia_handle ? ` (~${c.remilia_handle})` : ""}`
+      : "◐ Extension connected (open www.remilia.net tab)";
+    buttons.push(pwBtn, extBtn, repairBtn);
+    compExtras.push(el("div", {className: "pd-msg", textContent: cState}), pwBox, pwMsg);
+  }
   const out = el("button", {type: "button", className: "makebtn plain", textContent: "SIGN OUT", title: "Signs you out of RemiDex in this browser. Your bot keeps running."});
   out.onclick = async () => { out.disabled = true; try { await post("/api/sign-out", {}); } catch {} location.replace("/"); };
   buttons.push(backup, restore, pick, out);
-  return el("div", {className: "pd-foot"}, editNote ? el("div", {className: `pd-msg ${editNote[0]}`, textContent: editNote[1]}) : "", el("div", {className: "pd-actions", style: "flex-wrap:wrap"}, ...buttons));
+  return el("div", {className: "pd-foot"}, editNote ? el("div", {className: `pd-msg ${editNote[0]}`, textContent: editNote[1]}) : "", el("div", {className: "pd-actions", style: "flex-wrap:wrap"}, ...buttons), ...compExtras);
 }
 /* Editing your profile: name, bio and top 5 friends. Saving hands the change to the bot, which makes it on RemiliaNET
    with your sign-in (the dashboard has none) within seconds; the card shows how that went. */

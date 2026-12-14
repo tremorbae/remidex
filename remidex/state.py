@@ -9,6 +9,7 @@ import urllib.request
 
 import quests
 import store
+from remidex import relay
 from remidex.core import (
     DASH_DIR,
     GAME_FILE,
@@ -151,7 +152,7 @@ def save_picture(site, handle, url):
             return False
     except OSError:
         pass
-    if url.startswith("/"):
+    if url.startswith("/") or (relay.active() and relay.is_remilia_url(url)):
         picture = site.download(url)
     elif url.startswith("https://pfp.remilia.net/"):
         try:

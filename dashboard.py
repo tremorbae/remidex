@@ -33,7 +33,7 @@ ThreadingHTTPServer.request_queue_size = 128
 import poke_browser as bot
 import quests
 import store
-from remidex import browser, says, social
+from remidex import browser, relay, says, social
 
 HOST, PORT = "127.0.0.1", int(os.environ.get("REMIDEX_PORT") or 8642)  # (each person's dashboard has a port of its own)
 NAMES = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}  # what the dashboard answers to: this server, as the website asks it
@@ -134,12 +134,36 @@ def _read_bytes_safe(local):
         return None
 
 
+def _fetch_bytes(url, timeout=8, headers=None):
+    """Fetches raw bytes from url, routing RemiliaNET origins through the Browser Relay when active."""
+    if relay.active() and relay.is_remilia_url(url):
+        h = os.environ.get("REMIDEX_HANDLE") or bot.read_json(bot.STATE_FILE).get("handle") or Path(bot.STATE_FILE).resolve().parent.name
+        st, resp_hdrs, raw, cf, err = relay.request(h, "GET", url, headers=headers, timeout=timeout)
+        if cf or err or st < 200 or st >= 400:
+            return None, st, resp_hdrs
+        return raw, st, resp_hdrs
+    req_headers = {"User-Agent": bot.USER_AGENT, **(headers or {})}
+    with urllib.request.urlopen(urllib.request.Request(url, headers=req_headers), timeout=timeout) as r:
+        try:
+            raw = r.read(20 * 1024 * 1024)
+        except TypeError:
+            raw = r.read()
+        hdrs = getattr(r, "headers", None)
+        return raw, getattr(r, "status", 200), (dict(hdrs) if hdrs else {})
+
+
+def _fetch_json(url, timeout=8):
+    raw, _, _ = _fetch_bytes(url, timeout=timeout, headers={"Accept": "application/json"})
+    return json.loads(raw.decode("utf-8", "replace")) if raw else None
+
+
 def fetch_once(url, local):
     """The file kept at local, downloaded from url the first time (up to 20 MB). Returns its bytes, or None if unavailable."""
     if not local.exists():
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": bot.USER_AGENT}), timeout=4) as r:
-                data = r.read(20 * 1024 * 1024)
+            data, _, _ = _fetch_bytes(url, timeout=4)
+            if not data:
+                return None
         except (OSError, http.client.HTTPException, ValueError):
             return None
         try:
@@ -171,9 +195,7 @@ def live_friends(handle, fresh=False):
             time.sleep(0.2)
         query = urllib.parse.urlencode({"username": handle, "page": page, "limit": 50})
         try:
-            request = urllib.request.Request(f"{bot.SITE}/api/profile/friends?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"})
-            with urllib.request.urlopen(request, timeout=4) as r:
-                body = json.load(r)
+            body = _fetch_json(f"{bot.SITE}/api/profile/friends?{query}", timeout=4)
         except (OSError, http.client.HTTPException, ValueError, AttributeError):
             with _live_friends_lock:
                 _live_friends_cooldown[handle] = time.time() + 180
@@ -203,9 +225,7 @@ def live_profile(handle):
     if hit and time.time() - hit[0] < LIVE_FOR:
         return hit[1]
     try:
-        request = urllib.request.Request(f"{bot.SITE}/api/profile/~{urllib.parse.quote(handle, safe='')}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=4) as r:
-            user = json.load(r).get("user")
+        user = (_fetch_json(f"{bot.SITE}/api/profile/~{urllib.parse.quote(handle, safe='')}", timeout=4) or {}).get("user")
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         user = None
     user = user if isinstance(user, dict) else None
@@ -394,8 +414,7 @@ def mention_search(typed):
         return hit[1]
     query = urllib.parse.urlencode({"q": typed, "limit": 6})
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"{bot.SITE}/api/profile/search?{query}", headers={"User-Agent": bot.USER_AGENT, "Accept": "application/json"}), timeout=8) as r:
-            found = json.load(r).get("result")
+        found = (_fetch_json(f"{bot.SITE}/api/profile/search?{query}", timeout=8) or {}).get("result")
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return []
     people = []
@@ -1368,7 +1387,8 @@ def status():
         "look": {"hue": look.get("color") if isinstance(look.get("color"), (int, float)) else 204,
                  "name": look.get("display_name") or look.get("displayName"), "pfp": (bot.DASH_DIR / "pfp").exists()},
         "jobs": running_jobs(),
-        "needs_login": bool(state.get("needs_login")) or not browser.COOKIES_FILE.exists(),
+        "needs_login": bool(state.get("needs_login")) or (not relay.active() and not browser.COOKIES_FILE.exists()),
+        "companion": relay.status(state.get("handle") or Path(bot.APP_DIR).name) or {"companion_mode": False},
         "handle": state.get("handle"),
         "pokes": {"next_at": state.get("next_slot_at"), "friends": len(state.get("friends") or [])},
         "today": today_counts(),
@@ -1692,6 +1712,8 @@ class Handler(BaseHTTPRequestHandler):
             body, kind = json.dumps(mention_search(asked[1])).encode(), "application/json"
         elif self.path == "/api/remilia-activity":
             body, kind = json.dumps(remilia_activity()).encode(), "application/json"
+        elif self.path == "/api/companion/status":
+            body, kind = json.dumps(relay.status(bot.read_json(bot.STATE_FILE).get("handle") or Path(bot.APP_DIR).name) or {"companion_mode": False}).encode(), "application/json"
         elif self.path in ("/api/trophies", "/api/trophies?fresh=1"):
             body, kind = json.dumps(trophy_case(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
         elif (trophy := TROPHY_ICON.match(self.path)) and (body := trophy_picture(int(trophy[1]))):
@@ -2064,6 +2086,29 @@ class Handler(BaseHTTPRequestHandler):
         asked = self.headers.get("Range")
         headers = {"User-Agent": bot.USER_AGENT, **({"Range": asked} if asked and re.fullmatch(r"bytes=\d*-\d*", asked) else {})}
         started = False
+        if relay.active():
+            h = bot.read_json(bot.STATE_FILE).get("handle") or Path(bot.APP_DIR).name
+            st, resp_hdrs, raw, cf, err = relay.request(h, "GET", f"{bot.SITE}/media/{media_id}", headers=headers, timeout=20)
+            if cf or err or st not in (200, 206):
+                self.send_error(416 if st == 416 else 404 if st == 404 else 502)
+                return
+            lower_hdrs = {k.lower(): v for k, v in resp_hdrs.items()}
+            kind = lower_hdrs.get("content-type", "").split(";")[0]
+            if not (kind.startswith("video/") or kind == "application/octet-stream"):
+                self.send_error(404)
+                return
+            self.send_response(st)
+            self.send_header("Content-Type", kind if kind.startswith("video/") else "video/mp4")
+            for name in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                if lower_hdrs.get(name.lower()):
+                    self.send_header(name, lower_hdrs[name.lower()])
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_with_safe_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         try:
             with urllib.request.urlopen(urllib.request.Request(f"{bot.SITE}/media/{media_id}", headers=headers), timeout=20) as r:
                 kind = (r.headers.get("Content-Type") or "").split(";")[0]

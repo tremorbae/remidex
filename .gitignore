@@ -5,6 +5,7 @@ __pycache__/
 *.pdf
 # Screenshots: the dashboard shows your account and other people, so none belongs in the repo.
 *.png
+!extension/icons/*.png
 
 # Your sign-in and everything RemiDex saves live outside this folder (see remidex/places.py). These are here in case a
 # copy ever ends up in it anyway: none of it must ever be committed. (The only JSON here is the item list and the recipes.)

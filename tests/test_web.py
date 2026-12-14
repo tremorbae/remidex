@@ -4,17 +4,20 @@ site's own pages; sign-ins are limited; signing out and deleting work; the sched
 time; recipe results and the activity feed are shared, news about someone goes to them only (an empty disk in a temp
 folder, a stand-in for the sign-in, each person's real dashboard run offline, stand-in rounds: nothing reaches RemiliaNET)."""
 import http.client
+import io
 import json
+import os
 import shutil
 import sys
 import threading
 import time
+import zipfile
 import support
 web = support.load_site()
 ok = support.Checks()
 import poke_browser as pb  # noqa: E402
 import dashboard  # noqa: E402
-from remidex import loop, recipes, social  # noqa: E402
+from remidex import browser, core, loop, recipes, relay, social  # noqa: E402
 
 DATA = web.DATA
 web.DESK_COMMAND = [sys.executable, str(support.ROOT / "tests" / "offline.py"), str(support.ROOT / "dashboard.py")]
@@ -772,6 +775,203 @@ try:
 finally:
     local_desks.stop_all()
     web.DESK_COMMAND, web.DESKS_MOST = orig_desk_cmd, orig_desks_most
+
+# 6. Password auth, companion extension bundle, and RelayHub SSE request/CF roundtrip
+EXT_ORIGIN = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+
+
+def ask_ext(path, token, body=None, origin=EXT_ORIGIN, stream=False):
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    headers = {"Host": "remidex.test", "X-Forwarded-Proto": "https"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if origin is not None:
+        headers["Origin"] = origin
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    connection.request("GET" if body is None else "POST", path, body=None if body is None else json.dumps(body).encode(), headers=headers)
+    answer = connection.getresponse()
+    if stream:
+        return connection, answer
+    raw = answer.read()
+    connection.close()
+    return answer.status, answer.headers, raw
+
+
+orig_relay_url = os.environ.get("REMIDEX_RELAY_URL")
+orig_relay_secret = os.environ.get("REMIDEX_RELAY_SECRET")
+orig_remidex_home = os.environ.get("REMIDEX_HOME")
+orig_remidex_handle = os.environ.get("REMIDEX_HANDLE")
+orig_cookies = core.COOKIES_FILE
+orig_state = core.STATE_FILE
+pw_home = web.USERS_DIR / "pw_user"
+web.add_invite("pw_user")
+pw_code = web.generate_invite_code("pw_user")
+web.add_invite("uninit_user")
+uninit_code = web.generate_invite_code("uninit_user")
+sse_conn = None
+sse_thread = None
+try:
+    st_z, _, zip_bytes = ask("/companion.zip")
+    zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    expected_zip = {f"remidex-companion/{name}" for name in ("manifest.json", "background.js", "remilia.js", "remidex_bridge.js", "popup.html", "popup.js", "icons/icon128.png")}
+    ok(st_z == 200 and expected_zip <= set(zf.namelist()),
+       f"GET /companion.zip bundles the Chrome extension files ({len(zf.namelist())} entries)")
+
+    inv_before = json.loads(ask("/api/invited", {"code": pw_code})[2])
+    ok(inv_before.get("invited") is True and inv_before.get("handle") == "pw_user" and inv_before.get("has_password") is False,
+       f"POST /api/invited reports has_password=False before password setup ({inv_before})")
+
+    bad_short = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "code": pw_code, "password": "short"}, address="198.51.100.40")[0]
+    bad_uninit = ask("/api/sign-in", {"mode": "password", "handle": "uninit_user", "password": "secret-password-9"}, address="198.51.100.40")[0]
+    ok(bad_short in (400, 403) and bad_uninit == 403,
+       f"password setup rejects <8 char password ({bad_short}) and uninitialized handle without code ({bad_uninit})")
+
+    st_pw, hdr_pw, body_pw = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "code": pw_code, "password": "secret-password-9"}, address="198.51.100.41")
+    pw_res = json.loads(body_pw)
+    pw_cookie = f"remidex={set_cookies(hdr_pw)['remidex'][0]}"
+    ok(st_pw == 200 and pw_res.get("signed_in") is True and pw_res.get("handle") == "pw_user" and pw_home.is_dir(),
+       f"invite code + password creates user account and session ({st_pw}, {pw_res})")
+
+    inv_after = json.loads(ask("/api/invited", {"handle": "pw_user"})[2])
+    bad_wrong = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "wrong-password-1"}, address="198.51.100.41")[0]
+    st_ret, hdr_ret, body_ret = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "secret-password-9"}, address="198.51.100.42")
+    ok(inv_after.get("has_password") is True and bad_wrong == 403 and st_ret == 200 and json.loads(body_ret).get("signed_in") is True,
+       f"returning user signs in with handle + password while wrong password is rejected ({inv_after}, {bad_wrong}, {st_ret})")
+    pw_cookie = f"remidex={set_cookies(hdr_ret)['remidex'][0]}"
+
+    tok_info = json.loads(ask("/api/companion/token", cookie=pw_cookie)[2])
+    tok1 = tok_info.get("token", "")
+    rot_info = json.loads(ask("/api/companion/token", {}, cookie=pw_cookie)[2])
+    tok2 = rot_info.get("token", "")
+    ok(tok1 and tok2 and tok1 != tok2, "companion token can be fetched and rotated by signed-in user")
+
+    evil_reply = ask_ext("/api/companion/reply", tok2, {"id": "x", "status": 200, "body": "{}"}, origin="https://evil.example")[0]
+    bad_tok_reply = ask_ext("/api/companion/reply", tok1, {"id": "x", "status": 200, "body": "{}"})[0]
+    ok(evil_reply == 403 and bad_tok_reply in (401, 403),
+       f"companion endpoint blocks untrusted web origin ({evil_reply}) and old token ({bad_tok_reply})")
+
+    hub_url = web.relay_hub.start()
+    os.environ["REMIDEX_RELAY_URL"] = hub_url
+    os.environ["REMIDEX_RELAY_SECRET"] = web.relay_hub.secret
+    os.environ["REMIDEX_HOME"] = str(pw_home)
+    os.environ["REMIDEX_HANDLE"] = "pw_user"
+    support.patch(COOKIES_FILE=pw_home / "cookies.json", STATE_FILE=pw_home / "state.json")
+
+    sse_conn, sse_resp = ask_ext("/api/companion/stream", tok2, stream=True)
+    ok(sse_resp.status == 200, f"extension opens authenticated SSE stream ({sse_resp.status})")
+    hello_st = ask_ext("/api/companion/hello", tok2, {"tab_open": True, "cf_blocked": False, "remilia_handle": "pw_user"})[0]
+    comp_st = json.loads(ask("/api/companion/status", cookie=pw_cookie)[2])
+    ok(hello_st == 200 and comp_st.get("connected") is True and comp_st.get("tab_open") is True and web.relay_hub.can_run("pw_user"),
+       f"hello marks companion connected and runnable ({hello_st}, {comp_st})")
+
+    seen_calls = []
+    stop_sse = threading.Event()
+
+    def sse_worker():
+        event_name = ""
+        while not stop_sse.is_set():
+            try:
+                line_bytes = sse_resp.readline()
+            except Exception:
+                break
+            if not line_bytes:
+                break
+            line = line_bytes.decode("utf-8", "replace").strip()
+            if line.startswith("event:"):
+                event_name = line.partition(":")[2].strip()
+            elif line.startswith("data:") and event_name == "call":
+                call = json.loads(line.partition(":")[2].strip())
+                seen_calls.append(call)
+                url = call.get("url", "")
+                if "/api/profile/whoami" in url:
+                    ask_ext("/api/companion/reply", tok2, {
+                        "id": call["id"],
+                        "status": 403,
+                        "cf_challenge": True,
+                        "headers": {"content-type": "text/html"},
+                        "text": "<html><title>Just a moment...</title><script src='https://challenges.cloudflare.com/turnstile'></script></html>",
+                    })
+                elif "/api/profile/me" in url:
+                    ask_ext("/api/companion/reply", tok2, {
+                        "id": call["id"],
+                        "status": 200,
+                        "headers": {"content-type": "application/json"},
+                        "text": json.dumps({"handle": "pw_user", "display_name": "PW User"}),
+                    })
+                else:
+                    ask_ext("/api/companion/reply", tok2, {
+                        "id": call["id"],
+                        "status": 200,
+                        "headers": {"content-type": "application/json"},
+                        "text": json.dumps({"beetles": 42}),
+                    })
+                event_name = ""
+
+    sse_thread = threading.Thread(target=sse_worker, daemon=True)
+    sse_thread.start()
+
+    relay_site = browser.Site(cookies_file=pw_home / "cookies.json")
+    api_st, api_data = relay_site.api("GET", "/api/beetle/user")
+    dash_data = dashboard._fetch_json(f"{pb.SITE}/api/profile/me")
+    ok(api_st == 200 and api_data == {"beetles": 42} and (dash_data or {}).get("handle") == "pw_user",
+       f"Site.api and dashboard._fetch_json proxy through RelayHub SSE ({api_st} {api_data}, {dash_data})")
+
+    # Cloudflare 403 from extension pauses rounds without logging user out
+    cf_raised = None
+    try:
+        relay_site.require_sign_in()
+    except Exception as exc:
+        cf_raised = exc
+    pb.write_json(pw_home / "state.json", {"handle": "pw_user", "next_slot_at": 0})
+    orig_round_cmd = web.ROUND_COMMAND
+    web.ROUND_COMMAND = [sys.executable, "-c", "import time; time.sleep(5)"]
+    try:
+        web.scheduler.look()
+        sched_blocked = not web.scheduler.running(pw_home)
+    finally:
+        web.scheduler.stop_all()
+        web.ROUND_COMMAND = orig_round_cmd
+    ok(isinstance(cf_raised, RuntimeError) and not isinstance(cf_raised, browser.NeedsLogin)
+       and web.signed_in(pw_home) and not web.relay_hub.can_run("pw_user") and sched_blocked
+       and not pb.read_json(pw_home / "state.json").get("needs_login"),
+       f"Cloudflare challenge pauses scheduler cleanly without setting needs_login ({type(cf_raised).__name__})")
+
+    stop_sse.set()
+    try:
+        if sse_conn.sock:
+            sse_conn.sock.close()
+    except Exception:
+        pass
+    sse_conn.close()
+    sse_conn = None
+
+    ch_pw_st = ask("/api/companion/password", {"password": "new-password-99"}, cookie=pw_cookie)[0]
+    old_fail = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "secret-password-9"}, address="198.51.100.43")[0]
+    new_ok = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "new-password-99"}, address="198.51.100.44")[0]
+    ok(ch_pw_st == 200 and old_fail == 403 and new_ok == 200,
+       f"POST /api/companion/password updates RemiDex login password ({ch_pw_st}, {old_fail}, {new_ok})")
+finally:
+    web.relay_hub.stop()
+    if sse_conn is not None:
+        try:
+            if sse_conn.sock:
+                sse_conn.sock.close()
+            sse_conn.close()
+        except Exception:
+            pass
+    if sse_thread is not None:
+        sse_thread.join(timeout=1)
+    for key, val in (("REMIDEX_RELAY_URL", orig_relay_url), ("REMIDEX_RELAY_SECRET", orig_relay_secret),
+                     ("REMIDEX_HOME", orig_remidex_home), ("REMIDEX_HANDLE", orig_remidex_handle)):
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+    support.patch(COOKIES_FILE=orig_cookies, STATE_FILE=orig_state)
+    shutil.rmtree(pw_home, ignore_errors=True)
+    web.remove_invite("pw_user")
+    web.remove_invite("uninit_user")
 
 web.desks.stop_all()
 server.shutdown()

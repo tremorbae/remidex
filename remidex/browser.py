@@ -18,6 +18,7 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
+from remidex import relay
 from remidex.core import (
     APP_DIR,
     COOKIES_FILE,
@@ -148,10 +149,30 @@ class Site:
                 elif k in self.cookies:
                     del self.cookies[k]
 
+    def _relay_handle(self):
+        return read_json(STATE_FILE).get("handle") or Path(APP_DIR).name
+
     def api(self, method, path, body=None, _retry_auth=True):
-        """Sends an HTTP request with saved sign-in cookies.
+        """Sends an HTTP request with saved sign-in cookies (or routes via Browser Relay when active).
         Status 0 means it couldn't be sent or connection failed."""
         url = SITE + path if path.startswith("/") else path
+        if relay.active() and relay.is_remilia_url(url):
+            req_headers = {"Accept": "application/json"}
+            if body is not None:
+                req_headers["Content-Type"] = "application/json"
+            status, _, raw_bytes, cf, err = relay.request(self._relay_handle(), method, url, body=body, headers=req_headers, timeout=35)
+            if cf:
+                note_health(0)
+                return 403, {"error": "Cloudflare check required in Chrome on www.remilia.net", "cf_challenge": True}
+            if err in ("companion_offline", "companion_busy", "companion_timeout") or str(err or "").startswith("relay_error:"):
+                note_health(0)
+                return 0, {"error": err}
+            try:
+                result_body = json.loads(raw_bytes.decode("utf-8", "replace")) if raw_bytes else None
+            except Exception:
+                result_body = None
+            note_health(status)
+            return status, result_body
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
@@ -230,11 +251,19 @@ class Site:
 
     def require_sign_in(self):
         handle, status = self.signed_in_handle(wait=3)
-        if not handle and status == 401 and self.cookies.get("refreshToken") and self.refresh_token():
+        if not handle and status == 401 and not relay.active() and self.cookies.get("refreshToken") and self.refresh_token():
             handle, status = self.signed_in_handle(wait=3)
         if handle:
-            self.save_cookies()
+            if not relay.active():
+                self.save_cookies()
             return handle
+        if relay.active():
+            st = relay.status(self._relay_handle())
+            if (st and st.get("cf_blocked")) or status == 403:
+                raise RuntimeError("RemiliaNET needs a Cloudflare check in your Chrome browser — open www.remilia.net and refresh")
+            if not st or not st.get("connected") or status == 0:
+                raise RuntimeError("Browser companion offline — open Chrome with the RemiDex extension")
+            raise RuntimeError("Sign in to www.remilia.net in Chrome so RemiDex Companion can act")
         if status == 401 or not self.cookies:
             raise NeedsLogin("the website isn't signed in any more")
         raise RuntimeError(f"couldn't check the sign-in (HTTP {status})")
@@ -332,6 +361,9 @@ class Site:
     def download(self, path):
         """Downloads a file from the site (attaching credentials only for SITE's own origin)."""
         url = SITE + path if path.startswith("/") else path
+        if relay.active() and relay.is_remilia_url(url):
+            st, _, raw_bytes, cf, err = relay.request(self._relay_handle(), "GET", url, timeout=30)
+            return raw_bytes[:10 * 1024 * 1024] if st == 200 and not cf and not err else None
         headers = {"User-Agent": USER_AGENT}
         parsed = urllib.parse.urlparse(url)
         same_origin = (parsed.scheme.lower(), parsed.netloc.lower()) == (
@@ -377,33 +409,53 @@ class Site:
             f"Content-Type: {content_type}\r\n\r\n"
         ).encode("utf-8") + file_data + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-        headers = {
-            "User-Agent": USER_AGENT,
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Origin": SITE,
-            "Referer": SITE + "/",
-        }
-        cookie_hdr = self._cookie_header()
-        if cookie_hdr:
-            headers["Cookie"] = cookie_hdr
-        if "authToken" in self.cookies:
-            headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
-        req = urllib.request.Request(f"{SITE}/media/upload/", data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                self._update_cookies(resp.headers)
-                raw = resp.read()
-                try:
-                    data = json.loads(raw) if raw else {}
-                except Exception:
-                    data = {}
-                token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
-                if resp.status != 200 or not token:
-                    note_health(resp.status)
-                    return None, "the upload was refused"
-        except Exception as e:
-            note_health(0)
-            return None, f"upload failed: {e}"
+        if relay.active():
+            st, _, raw_bytes, cf, err = relay.request(
+                self._relay_handle(),
+                "POST",
+                f"{SITE}/media/upload/",
+                binary_body=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                timeout=60,
+            )
+            if cf or err or st != 200:
+                note_health(0 if cf or err else st)
+                return None, "Cloudflare check required in Chrome" if cf else f"the upload was refused (HTTP {st})"
+            try:
+                data = json.loads(raw_bytes.decode("utf-8", "replace")) if raw_bytes else {}
+            except Exception:
+                data = {}
+            token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
+            if not token:
+                return None, "the upload was refused"
+        else:
+            headers = {
+                "User-Agent": USER_AGENT,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Origin": SITE,
+                "Referer": SITE + "/",
+            }
+            cookie_hdr = self._cookie_header()
+            if cookie_hdr:
+                headers["Cookie"] = cookie_hdr
+            if "authToken" in self.cookies:
+                headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
+            req = urllib.request.Request(f"{SITE}/media/upload/", data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    self._update_cookies(resp.headers)
+                    raw = resp.read()
+                    try:
+                        data = json.loads(raw) if raw else {}
+                    except Exception:
+                        data = {}
+                    token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
+                    if resp.status != 200 or not token:
+                        note_health(resp.status)
+                        return None, "the upload was refused"
+            except Exception as e:
+                note_health(0)
+                return None, f"upload failed: {e}"
 
         status, res = self.api("POST", "/media/upload/confirm", {"tokens": [token]})
         media_list = (res or {}).get("media") or []
@@ -691,15 +743,24 @@ class Site:
             if cookie_hdr:
                 req.add_header("Cookie", cookie_hdr)
 
+            status_code = 200
+            headers_page1 = None
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     self._update_cookies(resp.headers)
+                    status_code = resp.status
+                    headers_page1 = resp.headers
                     final_url = resp.geturl()
                     html_text = resp.read().decode("utf-8", "replace")
             except urllib.error.HTTPError as e:
                 self._update_cookies(e.headers)
+                status_code = e.code
+                headers_page1 = e.headers
                 final_url = e.geturl()
                 html_text = e.read().decode("utf-8", "replace")
+
+            if relay.has_cf_challenge(status_code, headers_page1, html_text):
+                return "RemiliaNET is blocking automated server login with a Cloudflare check. Use the RemiDex Chrome Extension instead"
 
             # Extract loginAction from Keycloakify kcContext or fallback form
             action_match = re.search(r'["\']loginAction["\']\s*:\s*["\']([^"\']+)["\']', html_text)
@@ -848,7 +909,9 @@ def new_here():
 
 
 def signed_out():
-    return bool(read_json(STATE_FILE).get("needs_login")) or not COOKIES_FILE.exists()
+    if bool(read_json(STATE_FILE).get("needs_login")):
+        return True
+    return False if relay.active() else not COOKIES_FILE.exists()
 
 
 def finish_sign_in(cookies, first_time, handle=None):

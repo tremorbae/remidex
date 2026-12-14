@@ -6,6 +6,7 @@ import random
 import time
 import traceback
 
+from remidex import relay
 from remidex.core import (
     APP_DIR,
     COOKIES_FILE,
@@ -284,8 +285,12 @@ def round_wanted(home):
     (the website's scheduler asks about everyone's)."""
     where = lambda f: home / f.name  # noqa: E731
     state = peek_state(where(STATE_FILE))
-    if state.get("needs_login") or not where(COOKIES_FILE).exists():
+    if state.get("needs_login") or (not relay.active() and not where(COOKIES_FILE).exists()):
         return False
+    if relay.active():
+        comp = relay.status(home.name)
+        if comp is not None and (not comp.get("connected") or comp.get("cf_blocked")):
+            return False
     settings = load_settings(where(OVERRIDES_FILE))
     if not settings.get("always_on") and where(LOOKING_FILE).exists() and not someone_looking(where(LOOKING_FILE)):
         return False  # app closed completely in browser: no rounds

@@ -77,19 +77,23 @@
     <div class="header"><span>登录</span><span>Sign in</span></div>
     <form id="handleForm" autocomplete="on">
       <img class="logo" src="/logo.svg" alt="RemiDex" width="150" height="40">
-      <p class="lead">Plays BeetleBoy and BeetleCraft on RemiliaNET for you. RemiDex is invite-only: enter your invite code to continue.</p>
-      <label>Invite code<input id="inviteCode" name="inviteCode" type="text" placeholder="REMI-XXXXXX" spellcheck="false" autocapitalize="characters" autocomplete="off" required autofocus></label>
+      <p class="lead" id="handleLead">Plays BeetleBoy and BeetleCraft on RemiliaNET for you. RemiDex is invite-only: enter your invite code to continue.</p>
+      <label id="codeRow">Invite code<input id="inviteCode" name="inviteCode" type="text" placeholder="REMI-XXXXXX" spellcheck="false" autocapitalize="characters" autocomplete="off" required autofocus></label>
+      <label id="handleRow" hidden>RemiliaNET handle<input id="inviteHandle" name="username" type="text" placeholder="~yourhandle" spellcheck="false" autocapitalize="off" autocomplete="username"></label>
       <button id="next" type="submit"><span class="spin" aria-hidden="true"></span><span>CONTINUE</span></button>
       <p class="note" id="handleNote" role="status" aria-live="polite">Not made by Remilia.</p>
+      <button class="plain" id="lookupToggle" type="button" hidden>Already set a password? Sign in with ~handle</button>
+      <p class="note" id="extHint" hidden><a href="/companion.zip" style="color:inherit;text-decoration:underline">Download RemiDex Chrome Extension</a></p>
     </form>
     <form id="form" autocomplete="on" hidden>
       <img class="logo" src="/logo.svg" alt="RemiDex" width="150" height="40">
-      <p class="lead">Plays BeetleBoy and BeetleCraft on RemiliaNET for you. Sign in with your RemiliaNET account to start your own.</p>
-      <label>Email<input id="email" name="username" type="text" inputmode="email" autocomplete="username" spellcheck="false" autocapitalize="off" required></label>
-      <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <p class="lead" id="formLead">Plays BeetleBoy and BeetleCraft on RemiliaNET for you. Sign in with your RemiliaNET account to start your own.</p>
+      <label id="emailRow">Email<input id="email" name="username" type="text" inputmode="email" autocomplete="username" spellcheck="false" autocapitalize="off" required></label>
+      <label id="passwordRow"><span id="passwordLabel">Password</span><input id="password" name="password" type="password" autocomplete="current-password" required></label>
       <button id="go" type="submit"><span class="spin" aria-hidden="true"></span><span id="goText">SIGN IN</span></button>
       <p class="note" id="note" role="status" aria-live="polite"></p>
       <button class="plain" id="notMe" type="button" hidden></button>
+      <p class="note" id="formExtNote" hidden><a href="/companion.zip" style="color:inherit;text-decoration:underline">Download RemiDex Chrome Extension</a></p>
     </form>
     <form id="codeForm" autocomplete="off" hidden>
       <img class="logo" src="/logo.svg" alt="RemiDex" width="150" height="40">
@@ -111,19 +115,44 @@ const keepHandle = h => { handle = h; try { h ? sessionStorage.setItem(HANDLE_KE
 const CODE_KEY = "remidexInviteCode";
 let inviteCodeVal = (() => { try { return sessionStorage.getItem(CODE_KEY) || ""; } catch { return ""; } })();
 const keepInviteCode = c => { inviteCodeVal = c || ""; try { c ? sessionStorage.setItem(CODE_KEY, c) : sessionStorage.removeItem(CODE_KEY); } catch {} };
-let state = {}, timer = 0, sending = false, stopping = false, ownError = null, asked = null, lastError = null, dismissedHome = false;  // asked: the code step shown last
+const HAS_PW_KEY = "remidexHasPassword";
+let hasPassword = (() => { try { const v = sessionStorage.getItem(HAS_PW_KEY); return v === "1" ? true : v === "0" ? false : null; } catch { return null; } })();
+const keepHasPassword = v => {
+  hasPassword = typeof v === "boolean" ? v : null;
+  try { v === true ? sessionStorage.setItem(HAS_PW_KEY, "1") : v === false ? sessionStorage.setItem(HAS_PW_KEY, "0") : sessionStorage.removeItem(HAS_PW_KEY); } catch {}
+};
+let state = {}, timer = 0, sending = false, stopping = false, ownError = null, asked = null, lastError = null, dismissedHome = false, lookupMode = "code";  // asked: the code step shown last
 
-function show(s) {  // how it's going (GET /api/sign-in): {signed_in, running, step, error, attempt, hue}
+function show(s) {  // how it's going (GET /api/sign-in): {signed_in, running, step, error, attempt, hue, has_password, needs_code}
   state = s;
-  if (s.signed_in) { remember(null); keepHandle(null); keepInviteCode(null); location.replace("/"); return; }  // signed in: on to the dashboard
+  if (s.signed_in) { remember(null); keepHandle(null); keepInviteCode(null); keepHasPassword(null); location.replace("/"); return; }  // signed in: on to the dashboard
   if (typeof s.hue === "number") document.documentElement.style.setProperty("--h", s.hue);
   if (!s.running) stopping = false;
-  if (!dismissedHome && !s.running && !handle && s.handle && s.needs_code === false) keepHandle(s.handle);
-  const codeStep = s.running && !stopping && (s.step === "code" || s.step === "checking");
+  const passwordMode = typeof s.has_password === "boolean";
+  if (!dismissedHome && !s.running && !handle && s.handle && s.needs_code === false) {
+    keepHandle(s.handle);
+    if (passwordMode) keepHasPassword(s.has_password);
+  }
+  if (handle && hasPassword === null && passwordMode && s.handle && s.handle.toLowerCase() === handle.toLowerCase()) {
+    keepHasPassword(s.has_password);
+  }
+  const codeStep = !passwordMode && s.running && !stopping && (s.step === "code" || s.step === "checking");
   if (asked && !codeStep) ownError = null;  // (what the code box said doesn't carry over)
-  const askHandle = !codeStep && !handle && !s.running && !sending;  // invite-only: the handle first, then the password
+  const askHandle = !codeStep && !handle && (!s.running || passwordMode) && !sending;  // invite-only: code or handle first, then password
   $("handleForm").hidden = !askHandle; $("form").hidden = codeStep || askHandle; $("codeForm").hidden = !codeStep;
   $("notMe").hidden = !handle; $("notMe").textContent = handle ? `Not ~${handle}?` : "";
+  const byHandle = passwordMode && lookupMode === "handle";
+  $("codeRow").hidden = byHandle; $("inviteCode").required = !byHandle;
+  $("handleRow").hidden = !byHandle; $("inviteHandle").required = byHandle;
+  $("lookupToggle").hidden = !passwordMode;
+  $("lookupToggle").textContent = byHandle ? "Have an invite code? Enter invite code" : "Already set a password? Sign in with ~handle";
+  $("handleLead").textContent = byHandle
+    ? "Plays BeetleBoy and BeetleCraft on RemiliaNET for you. Enter your RemiliaNET handle to sign in with your RemiDex password."
+    : passwordMode
+      ? "Plays BeetleBoy and BeetleCraft on RemiliaNET for you. Enter your invite code to continue, or sign in with your handle."
+      : "Plays BeetleBoy and BeetleCraft on RemiliaNET for you. RemiDex is invite-only: enter your invite code to continue.";
+  $("extHint").hidden = !passwordMode;
+  $("formExtNote").hidden = !passwordMode;
   if (codeStep) {
     const checking = s.step === "checking" || sending;
     $("code").disabled = $("verify").disabled = $("restart").disabled = checking;
@@ -137,16 +166,39 @@ function show(s) {  // how it's going (GET /api/sign-in): {signed_in, running, s
     return;
   }
   asked = null;
-  const working = (s.running || sending) && !stopping, ours = s.attempt != null && String(s.attempt) === mine();
+  const working = passwordMode ? sending : ((s.running || sending) && !stopping);
+  const ours = s.attempt != null && String(s.attempt) === mine();
   const error = working || stopping ? null : ownError || (ours ? s.error : null);
-  if (!working && !stopping && ours && s.error) ownError = s.error;  // (kept until the next try: the next look may not know this sign-in any more)
+  if (!passwordMode && !working && !stopping && ours && s.error) ownError = s.error;  // (kept until the next try: the next look may not know this sign-in any more)
+  $("emailRow").hidden = passwordMode; $("email").required = !passwordMode;
   $("go").disabled = $("email").disabled = $("password").disabled = working || stopping;
   $("go").classList.toggle("working", working || stopping);
-  $("goText").textContent = stopping ? "STOPPING…" : working ? "SIGNING IN…" : "SIGN IN";
-  $("note").textContent = stopping ? "Stopping the last sign-in." : working ? "Signing in to RemiliaNET. This takes about half a minute."
-    : error ? `Didn't sign in: ${error}.` : "Your password goes straight to RemiliaNET and isn't saved. RemiDex keeps the sign-in RemiliaNET gives, to run your bot. Not made by Remilia.";
+  if (passwordMode) {
+    const settingPassword = !hasPassword;
+    $("formLead").textContent = settingPassword
+      ? `Set a RemiDex password for ~${handle}.`
+      : `Sign in to RemiDex as ~${handle}.`;
+    $("passwordLabel").textContent = settingPassword ? "Create RemiDex password" : "RemiDex password";
+    $("password").autocomplete = settingPassword ? "new-password" : "current-password";
+    if (settingPassword) $("password").minLength = 8; else $("password").removeAttribute("minlength");
+    $("goText").textContent = working ? (settingPassword ? "SAVING…" : "SIGNING IN…") : (settingPassword ? "SET PASSWORD & SIGN IN" : "SIGN IN");
+    $("note").textContent = working
+      ? (settingPassword ? "Saving your RemiDex password and signing you in…" : "Signing in to RemiDex…")
+      : error ? `Didn't sign in: ${error}.`
+      : settingPassword
+        ? "Choose a password (at least 8 characters) for your RemiDex dashboard. RemiliaNET stays safely inside your Chrome Extension."
+        : "Enter your RemiDex password. RemiliaNET stays safely inside your Chrome Extension. Not made by Remilia.";
+  } else {
+    $("formLead").textContent = "Plays BeetleBoy and BeetleCraft on RemiliaNET for you. Sign in with your RemiliaNET account to start your own.";
+    $("passwordLabel").textContent = "Password";
+    $("password").autocomplete = "current-password";
+    $("password").removeAttribute("minlength");
+    $("goText").textContent = stopping ? "STOPPING…" : working ? "SIGNING IN…" : "SIGN IN";
+    $("note").textContent = stopping ? "Stopping the last sign-in." : working ? "Signing in to RemiliaNET. This takes about half a minute."
+      : error ? `Didn't sign in: ${error}.` : "Your password goes straight to RemiliaNET and isn't saved. RemiDex keeps the sign-in RemiliaNET gives, to run your bot. Not made by Remilia.";
+  }
   $("note").classList.toggle("bad", !!error);
-  if (error && error !== lastError && !$("password").value) $("password").focus();  // (once, as it appears)
+  if (error && error !== lastError) { $("password").focus(); $("password").select(); }
   lastError = error;
 }
 
@@ -158,8 +210,14 @@ async function check() {  // asks how it's going: often while signing in, now an
 
 async function send(path, body) {
   const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-  if (!r.ok) throw new Error(r.status === 409 ? "busy" : `HTTP ${r.status}`);
-  return r.json();
+  let data = null;
+  try { data = await r.json(); } catch {}
+  if (!r.ok) {
+    const err = new Error(r.status === 409 ? "busy" : `HTTP ${r.status}`);
+    if (data && typeof data.error === "string" && data.error) err.serverError = data.error;
+    throw err;
+  }
+  return data || {};
 }
 const sendError = err => err.message === "Failed to fetch" ? "RemiDex isn't answering. Try again in a minute."
   : err.message === "HTTP 403" ? "RemiDex is invite-only right now"
@@ -169,6 +227,31 @@ const sendError = err => err.message === "Failed to fetch" ? "RemiDex isn't answ
 
 $("form").onsubmit = async e => {
   e.preventDefault();
+  if (typeof state.has_password === "boolean") {
+    const password = $("password").value;
+    if (sending || !handle || !password) return;
+    if (!hasPassword && password.length < 8) {
+      ownError = "Password must be at least 8 characters";
+      show(state);
+      $("password").focus();
+      return;
+    }
+    ownError = null; sending = true; show(state);
+    try {
+      const res = await send("/api/sign-in", {mode: "password", handle, password, code: inviteCodeVal || undefined});
+      if (res && res.signed_in) {
+        $("password").value = "";
+        remember(null); keepHandle(null); keepInviteCode(null); keepHasPassword(null);
+        location.replace("/");
+        return;
+      }
+      ownError = (res && res.error) || "Sign-in did not complete";
+    } catch (err) {
+      ownError = err.serverError || sendError(err);
+    }
+    sending = false; check();
+    return;
+  }
   const email = $("email").value.trim(), password = $("password").value;
   if (sending || state.running || !email || !password) return;
   ownError = null; sending = true; show(state);
@@ -176,48 +259,78 @@ $("form").onsubmit = async e => {
     remember((await send("/api/sign-in", {email, password, handle, code: inviteCodeVal || undefined})).attempt);
     $("password").value = "";
   } catch (err) {
-    if (err.message !== "busy") ownError = sendError(err);  // (busy: signed in already, or one's under way: check says which)
+    if (err.message !== "busy") ownError = err.serverError || sendError(err);  // (busy: signed in already, or one's under way: check says which)
   }
   sending = false; check();
 };
 
 $("handleForm").onsubmit = async e => {
   e.preventDefault();
-  const code = $("inviteCode").value.trim().toUpperCase(), note = $("handleNote");
-  if (!code || sending) return;
-  sending = true; $("next").disabled = true; $("next").classList.add("working"); note.classList.remove("bad"); note.textContent = "Checking your invite code.";
-  let ok = false, matchedHandle = null;
+  const byHandle = typeof state.has_password === "boolean" && lookupMode === "handle";
+  const code = $("inviteCode").value.trim().toUpperCase();
+  const rawHandle = $("inviteHandle").value.trim().replace(/^~+/, "").toLowerCase();
+  const note = $("handleNote");
+  if ((byHandle ? !rawHandle : !code) || sending) return;
+  sending = true; $("next").disabled = true; $("next").classList.add("working");
+  note.classList.remove("bad");
+  note.textContent = byHandle ? "Checking handle…" : "Checking your invite code.";
+  let ok = false, matchedHandle = null, nextHasPassword = null, nextCode = null, pwServer = false;
   try {
-    const res = await send("/api/invited", {code});
-    if (res.invited === true && res.handle) {
-      ok = true;
-      matchedHandle = res.handle;
-      inviteCodeVal = code;
+    const res = await send("/api/invited", byHandle ? {handle: rawHandle} : {code});
+    pwServer = typeof res.has_password === "boolean";
+    if (byHandle) {
+      if (res.invited === true && res.handle && res.has_password === true) {
+        ok = true; matchedHandle = res.handle; nextHasPassword = true; nextCode = null;
+      } else if (res.invited === true && res.handle && res.has_password === false) {
+        note.textContent = `~${res.handle} doesn't have a password yet. Enter your invite code first.`;
+        note.classList.add("bad");
+      } else {
+        note.textContent = res.error || "Unknown handle. Check spelling or use your invite code.";
+        note.classList.add("bad");
+      }
+    } else if (res.invited === true && res.handle) {
+      ok = true; matchedHandle = res.handle; nextHasPassword = !!res.has_password; nextCode = code;
     } else {
       note.textContent = res.error || "Invalid invite code. Ask your admin for access.";
       note.classList.add("bad");
     }
   } catch (err) {
-    note.textContent = sendError(err);
+    note.textContent = err.serverError || sendError(err);
     note.classList.add("bad");
   }
   if (ok && matchedHandle) {
     keepHandle(matchedHandle);
-    keepInviteCode(code);
+    keepInviteCode(nextCode);
+    keepHasPassword(nextHasPassword);
+    ownError = null;
+    lastError = null;
   }
   sending = false; $("next").disabled = false; $("next").classList.remove("working");
   show(state);
-  if (ok) $("email").focus();
+  if (ok) (typeof state.has_password === "boolean" || pwServer ? $("password") : $("email")).focus();
+};
+
+$("lookupToggle").onclick = () => {
+  lookupMode = lookupMode === "handle" ? "code" : "handle";
+  const note = $("handleNote");
+  note.classList.remove("bad");
+  note.textContent = "Not made by Remilia.";
+  show(state);
+  (lookupMode === "handle" ? $("inviteHandle") : $("inviteCode")).focus();
 };
 
 $("notMe").onclick = () => {
   dismissedHome = true;
   keepHandle(null);
   keepInviteCode(null);
+  keepHasPassword(null);
   $("inviteCode").value = "";
+  $("inviteHandle").value = "";
+  $("password").value = "";
   ownError = null;
+  lastError = null;
   show(state);
-  $("inviteCode").focus();
+  (typeof state.has_password === "boolean" && lookupMode === "handle" ? $("inviteHandle") : $("inviteCode")).focus();
 };
 
 $("codeForm").onsubmit = async e => {

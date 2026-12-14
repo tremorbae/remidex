@@ -1,6 +1,7 @@
 """A change is never sent to RemiliaNET twice, the bot and the dashboard can't undo each other's changes, and every answer
 to a craft goes through the whole crafting code without a crash (fake page and site, temp files, no network)."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import support
 pb = support.load()
 ok = support.Checks()
 import dashboard  # noqa: E402
-from remidex import browser  # noqa: E402
+from remidex import browser, core, relay  # noqa: E402
 
 tmp = Path(tempfile.mkdtemp())
 support.patch(OVERRIDES_FILE=tmp / "overrides.json", PROFILE_EDIT_FILE=tmp / "edit.json", STATE_FILE=tmp / "state.json",
@@ -434,6 +435,48 @@ try:
         ok(raised_login, "require_sign_in raises NeedsLogin when refreshToken also fails")
     finally:
         browser.urllib.request.urlopen = real_rt_open
+
+    # 4. Browser Relay helpers: origin matching, Cloudflare detection, signed_out(), and relay routing
+    ok(relay.is_remilia_url("https://www.remilia.net/api/beetle/user")
+       and relay.is_remilia_url("https://pfp.remilia.net/u/a.png")
+       and not relay.is_remilia_url("https://evil.example/api/beetle/user"),
+       "relay.is_remilia_url matches only RemiliaNET hosts")
+    ok(relay.has_cf_challenge(403, {"CF-Mitigated": "challenge"}, b"")
+       and relay.has_cf_challenge(403, {}, "<html><title>Just a moment...</title><script src='https://challenges.cloudflare.com/'></script></html>")
+       and not relay.has_cf_challenge(403, {}, '{"error":"forbidden"}'),
+       "relay.has_cf_challenge detects Cloudflare headers/HTML without false-positiving normal 403 JSON")
+
+    orig_r_url = os.environ.get("REMIDEX_RELAY_URL")
+    orig_r_req = relay.request
+    relay_home = tmp / "relay_home"
+    relay_home.mkdir(exist_ok=True)
+    orig_cookies = core.COOKIES_FILE
+    support.patch(COOKIES_FILE=relay_home / "cookies.json")
+    try:
+        os.environ["REMIDEX_RELAY_URL"] = "http://127.0.0.1:9"
+        pb.write_json(dash_state, {"handle": "rel_user"})
+        ok(not browser.signed_out(), "browser.signed_out() returns False in relay mode without local cookies.json")
+        pb.write_json(dash_state, {"handle": "rel_user", "needs_login": True})
+        ok(browser.signed_out(), "browser.signed_out() returns True in relay mode when needs_login is set")
+
+        routed = []
+
+        def fake_relay_request(handle, method, target, body=None, binary_body=None, headers=None, timeout=35):
+            routed.append((handle, method, target))
+            return 200, {"content-type": "application/json"}, b'{"via":"relay"}', False, None
+
+        relay.request = fake_relay_request
+        r_site = browser.Site(cookies_file=relay_home / "cookies.json")
+        st_r, body_r = r_site.api("GET", "/api/beetle/state")
+        ok(st_r == 200 and body_r == {"via": "relay"} and routed == [("rel_user", "GET", f"{pb.SITE}/api/beetle/state")],
+           f"Site.api routes RemiliaNET requests via remidex.relay when active ({routed}, {body_r})")
+    finally:
+        relay.request = orig_r_req
+        support.patch(COOKIES_FILE=orig_cookies)
+        if orig_r_url is None:
+            os.environ.pop("REMIDEX_RELAY_URL", None)
+        else:
+            os.environ["REMIDEX_RELAY_URL"] = orig_r_url
 finally:
     support.patch(OVERRIDES_FILE=orig_ovr, STATE_FILE=orig_state, LOOKING_FILE=orig_look)
 ok.done()
