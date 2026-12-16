@@ -32,8 +32,10 @@ def is_remilia_url(target):
     if not isinstance(target, str) or not target:
         return False
     if target.startswith("/"):
-        return True
+        return not target.startswith("//")
     parsed = urllib.parse.urlparse(target)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
     host = (parsed.hostname or "").lower()
     site_host = (urllib.parse.urlparse(SITE).hostname or "").lower()
     return host == site_host or host == "remilia.net" or host.endswith(".remilia.net")
@@ -78,6 +80,9 @@ def request(handle, method, target, body=None, binary_body=None, headers=None, t
     base = url()
     if not base:
         return 0, {}, b"", False, "relay_inactive"
+    if binary_body is None and isinstance(body, (bytes, bytearray)):
+        binary_body = bytes(body)
+        body = None
     full = SITE + target if str(target).startswith("/") else str(target)
     payload = {
         "handle": str(handle or "").strip().lower(),
@@ -110,16 +115,26 @@ def request(handle, method, target, body=None, binary_body=None, headers=None, t
 
     if not isinstance(raw, dict):
         return 0, {}, b"", False, "bad_relay_payload"
-    st = int(raw.get("status") or 0)
+    raw_status = raw.get("status")
+    if isinstance(raw_status, bool):
+        return 0, {}, b"", False, "bad_relay_payload"
+    try:
+        st = int(raw_status or 0)
+    except (TypeError, ValueError):
+        return 0, {}, b"", False, "bad_relay_payload"
     resp_headers = raw.get("headers") if isinstance(raw.get("headers"), dict) else {}
-    if isinstance(raw.get("body_b64"), str):
+    b64 = raw.get("body_b64")
+    if isinstance(b64, str) and b64 != "":
         try:
-            data_bytes = base64.b64decode(raw["body_b64"])
+            data_bytes = base64.b64decode(b64, validate=True)
         except Exception:
-            data_bytes = b""
+            return st, resp_headers, b"", False, "bad_relay_payload"
     elif isinstance(raw.get("text"), str):
         data_bytes = raw["text"].encode("utf-8")
+    elif isinstance(b64, str):
+        data_bytes = b""
     else:
         data_bytes = b""
     cf = bool(raw.get("cf_challenge")) or has_cf_challenge(st, resp_headers, data_bytes[:4096])
-    return st, resp_headers, data_bytes, cf, raw.get("error")
+    err = raw.get("error")
+    return st, resp_headers, data_bytes, cf, (str(err) if err is not None else None)

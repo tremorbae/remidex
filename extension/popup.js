@@ -1,9 +1,22 @@
 const $ = id => document.getElementById(id);
 let currentOrigin = "https://remidex.xyz";
 
+function formatOrigin(origin) {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return String(origin || "unknown");
+  }
+}
+
 function draw() {
   chrome.runtime.sendMessage({type: "REMIDEX_STATUS"}, st => {
-    if (!st) return;
+    if (chrome.runtime.lastError || !st) {
+      $("badge").textContent = "WAIT"; $("badge").className = "pill";
+      $("acct").textContent = "Extension waking up…";
+      $("note").textContent = "Try reopening popup in a second.";
+      return;
+    }
     if (st.origin) currentOrigin = st.origin;
     const badge = $("badge");
     if (!st.paired) {
@@ -14,7 +27,7 @@ function draw() {
       $("unpair").hidden = true;
       return;
     }
-    $("acct").textContent = `~${st.handle} (${new URL(st.origin).host})`;
+    $("acct").textContent = `~${st.handle || "account"} (${formatOrigin(st.origin)})`;
     $("tab").textContent = st.cf_blocked ? "Cloudflare check needed" : st.tab_open ? `Ready${st.remilia_handle ? ` (~${st.remilia_handle})` : ""}` : "No open tab (using cookies)";
     if (st.cf_blocked) {
       badge.textContent = "CF CHECK"; badge.className = "pill warn";
@@ -32,6 +45,6 @@ function draw() {
 
 $("openDex").onclick = () => chrome.tabs.create({url: currentOrigin});
 $("openRemi").onclick = () => chrome.tabs.create({url: "https://www.remilia.net"});
-$("reconn").onclick = () => chrome.runtime.sendMessage({type: "REMIDEX_RECONNECT"}, () => setTimeout(draw, 300));
-$("unpair").onclick = () => chrome.runtime.sendMessage({type: "REMIDEX_UNPAIR"}, draw);
+$("reconn").onclick = () => chrome.runtime.sendMessage({type: "REMIDEX_RECONNECT"}, () => { void chrome.runtime.lastError; setTimeout(draw, 300); });
+$("unpair").onclick = () => chrome.runtime.sendMessage({type: "REMIDEX_UNPAIR"}, () => { void chrome.runtime.lastError; draw(); });
 draw();

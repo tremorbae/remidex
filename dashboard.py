@@ -38,7 +38,7 @@ from remidex import browser, relay, says, social
 HOST, PORT = "127.0.0.1", int(os.environ.get("REMIDEX_PORT") or 8642)  # (each person's dashboard has a port of its own)
 NAMES = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}  # what the dashboard answers to: this server, as the website asks it
 SCHEDULER_FILE = bot.SHARED_DIR / "scheduler.json"  # the website's scheduler, which runs everyone's rounds, says it's there
-ITEM_KEY = re.compile(r"^[a-z0-9_]{1,60}$")
+ITEM_KEY = re.compile(r"^[a-z0-9_]{1,60}\Z")
 MAX_LOCKED = 300  # items that can be switched off at once
 PAGE = Path(__file__).with_name("dashboard.html")
 SIGN_IN_PAGE = Path(__file__).with_name("signin.html")  # shown instead while the bot's signed out
@@ -134,14 +134,35 @@ def _read_bytes_safe(local):
         return None
 
 
+def _relay_handle():
+    for cand in (
+        os.environ.get("REMIDEX_HANDLE"),
+        bot.read_json(bot.STATE_FILE).get("handle"),
+        Path(bot.STATE_FILE).resolve().parent.name,
+        Path(bot.APP_DIR).name,
+    ):
+        if isinstance(cand, str):
+            clean = cand.strip().lstrip("~").lower()
+            if clean and clean != "site":
+                return clean
+    return ""
+
+
+def _looks_like_html(data):
+    return isinstance(data, (bytes, bytearray)) and data.lstrip()[:16].lower().startswith((b"<!doctype", b"<html"))
+
+
 def _fetch_bytes(url, timeout=8, headers=None):
     """Fetches raw bytes from url, routing RemiliaNET origins through the Browser Relay when active."""
     if relay.active() and relay.is_remilia_url(url):
-        h = os.environ.get("REMIDEX_HANDLE") or bot.read_json(bot.STATE_FILE).get("handle") or Path(bot.STATE_FILE).resolve().parent.name
-        st, resp_hdrs, raw, cf, err = relay.request(h, "GET", url, headers=headers, timeout=timeout)
-        if cf or err or st < 200 or st >= 400:
-            return None, st, resp_hdrs
-        return raw, st, resp_hdrs
+        h = _relay_handle()
+        if h:
+            st, resp_hdrs, raw, cf, err = relay.request(h, "GET", url, headers=headers, timeout=timeout)
+            if cf or err or st == 429 or st >= 500 or st < 200:
+                raise OSError(err or ("cf_challenge" if cf else f"HTTP {st}"))
+            if st >= 400:
+                raise urllib.error.HTTPError(url, st, f"HTTP {st}", resp_hdrs, None)
+            return raw, st, resp_hdrs
     req_headers = {"User-Agent": bot.USER_AGENT, **(headers or {})}
     with urllib.request.urlopen(urllib.request.Request(url, headers=req_headers), timeout=timeout) as r:
         try:
@@ -162,7 +183,7 @@ def fetch_once(url, local):
     if not local.exists():
         try:
             data, _, _ = _fetch_bytes(url, timeout=4)
-            if not data:
+            if not data or _looks_like_html(data):
                 return None
         except (OSError, http.client.HTTPException, ValueError):
             return None
@@ -198,6 +219,8 @@ def live_friends(handle, fresh=False):
             body = _fetch_json(f"{bot.SITE}/api/profile/friends?{query}", timeout=4)
         except (OSError, http.client.HTTPException, ValueError, AttributeError):
             with _live_friends_lock:
+                if len(_live_friends_cooldown) > 200:
+                    _live_friends_cooldown.clear()
                 _live_friends_cooldown[handle] = time.time() + 180
             return None
         if not isinstance(body, dict):
@@ -213,27 +236,38 @@ def live_friends(handle, fresh=False):
             return result
     result = sorted(set(handles))
     with _live_friends_lock:
+        if len(_live_friends) > 200:
+            _live_friends.clear()
         _live_friends[handle] = (time.time(), result)
     return result
 
 
-def live_profile(handle):
-    """Someone's public RemiliaNET profile ("user"), read live from the site (no sign-in needed), reused for LIVE_FOR
-    seconds. None if it can't be had."""
+def _live_profile_checked(handle):
     with _live_lock:
         hit = _live.get(handle)
     if hit and time.time() - hit[0] < LIVE_FOR:
-        return hit[1]
+        return hit[1], False
     try:
-        user = (_fetch_json(f"{bot.SITE}/api/profile/~{urllib.parse.quote(handle, safe='')}", timeout=4) or {}).get("user")
-    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        body = _fetch_json(f"{bot.SITE}/api/profile/~{urllib.parse.quote(handle, safe='')}", timeout=4)
+        user = (body or {}).get("user") if isinstance(body, dict) else None
+    except urllib.error.HTTPError as e:
+        if e.code not in (404, 410):
+            return None, True
         user = None
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None, True
     user = user if isinstance(user, dict) else None
     with _live_lock:
         if len(_live) > 500:
             _live.clear()
         _live[handle] = (time.time(), user)
-    return user
+    return user, False
+
+
+def live_profile(handle):
+    """Someone's public RemiliaNET profile ("user"), read live from the site (no sign-in needed), reused for LIVE_FOR
+    seconds. None if it can't be had."""
+    return _live_profile_checked(handle)[0]
 
 
 def pic_source(url):
@@ -278,7 +312,10 @@ def person_picture(handle):
         missed_at = _no_picture.get(handle, 0)
     if time.time() - missed_at < NO_PICTURE_FOR:
         return None
-    _, _, pic_url = bot.parse_user(live_profile(handle), handle) or (None, None, None)
+    user, transient = _live_profile_checked(handle)
+    if transient:
+        return None
+    _, _, pic_url = bot.parse_user(user, handle) or (None, None, None)
     full = pic_source(pic_url)
     data = remilia_picture(full) if full else None
     if data:
@@ -286,7 +323,7 @@ def person_picture(handle):
             _write_bytes_atomic(local, data)
         except OSError:
             pass
-    else:
+    elif not full:
         with _cache_lock:
             if len(_no_picture) > 1000:
                 _no_picture.clear()
@@ -585,8 +622,10 @@ def profile_request(request):
     own_trophies = lambda: {t.get("id") for t in (my_profile()[1] or {}).get("allTrophies") or [] if isinstance(t, dict)}  # noqa: E731
     checks = {"displayName": lambda v: isinstance(v, str) and 0 < len(v.strip()) <= PROFILE_LIMITS["displayName"],
               "bio": lambda v: isinstance(v, str) and len(v) <= PROFILE_LIMITS["bio"],
-              "friendsDisplayed": lambda v: isinstance(v, list) and len(v) <= PROFILE_LIMITS["friendsDisplayed"] and len(set(v)) == len(v) and all(h in friends for h in v),
-              "achievementsDisplayed": lambda v: isinstance(v, list) and len(v) <= PROFILE_LIMITS["achievementsDisplayed"] and len(set(v)) == len(v) and all(type(i) is int and i in mine for i in v)}
+              "friendsDisplayed": lambda v: (isinstance(v, list) and len(v) <= PROFILE_LIMITS["friendsDisplayed"]
+                                             and all(isinstance(h, str) and h in friends for h in v) and len(set(v)) == len(v)),
+              "achievementsDisplayed": lambda v: (isinstance(v, list) and len(v) <= PROFILE_LIMITS["achievementsDisplayed"]
+                                                  and all(type(i) is int and i in mine for i in v) and len(set(v)) == len(v))}
     checks["shelves"] = lambda v: (isinstance(v, list) and len(v) == 15 and all(type(i) is int for i in v) and len({i for i in v if i}) == sum(1 for i in v if i)  # 15 places, none twice,
                                    and {i for i in v if i} <= own_trophies())  # and only trophies you have
     edit = {k: request[k] for k in checks if k in request}
@@ -676,7 +715,19 @@ def fan_file(path, folder, base=FAN_ART):
 
 
 def image_type(data):
-    return "image/webp" if data[8:12] == b"WEBP" else "image/png" if data[:4] == b"\x89PNG" else "image/gif" if data[:3] == b"GIF" else "image/jpeg"
+    if not data or _looks_like_html(data):
+        return None
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:4] == b"\x89PNG":
+        return "image/png"
+    if data[:3] == b"GIF":
+        return "image/gif"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if b"<svg" in data[:256].lower():
+        return "image/svg+xml"
+    return None
 
 
 def card_art(key, part):
@@ -689,7 +740,7 @@ def card_art(key, part):
         data = fan_file(path, "card" if part == "char" else "card-bg")
     if not data and part == "bg" and str(known.get("bg", "")).startswith(WIKI):  # else the scene from the Remilia wiki
         data = fan_file(known["bg"], "card-bg", base="")
-    return (data, image_type(data)) if data else None
+    return (data, image_type(data) or "image/jpeg") if data and not _looks_like_html(data) else None
 
 
 def item_art(key):
@@ -703,7 +754,7 @@ def item_art(key):
         return data, "image/png"
     path = (CATALOG.get(key) or {}).get("art") or EXTRA_ART.get(key)
     data = fan_file(path, "") if path else None
-    return (data, image_type(data)) if data else None
+    return (data, image_type(data) or "image/jpeg") if data and not _looks_like_html(data) else None
 
 
 def all_items(bag, cards):
@@ -760,7 +811,8 @@ def keep_history():
             if (st.st_size, st.st_mtime_ns) != (_ingested["size"], _ingested["mtime"]):
                 store.ingest_log(LOG_FILE)
                 st2 = LOG_FILE.stat()
-                _ingested.update(size=st2.st_size, mtime=st2.st_mtime_ns)
+                if (st2.st_size, st2.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
+                    _ingested.update(size=st.st_size, mtime=st.st_mtime_ns)
         except (sqlite3.Error, OSError):
             pass
 
@@ -1041,20 +1093,23 @@ def remilia_achievements():
     mine = bot.read_json(bot.MY_ACHIEVEMENTS_FILE)
     if not mine:
         return None
-    owned, shown = {a["id"]: a for a in mine.get("all") or [] if isinstance(a, dict) and "id" in a}, mine.get("shown") or []
+    shown = listed(mine.get("shown"))
+    owned = {a["id"]: a for a in listed(mine.get("all")) if isinstance(a, dict) and "id" in a}
     keep_history()
     progress = {"friends": mine.get("friends"), "streak": store.streak()}
     order = [i for i in shown if i in owned] + sorted((i for i in owned if i not in shown), key=lambda i: owned[i].get("grantedAt") or "", reverse=True)
     locked = []
-    for key, a in (bot.read_json(bot.ACHIEVEMENT_LIST_FILE).get("achievements") or {}).items():
-        if not key.isdigit() or int(key) in owned:
+    ach_map = bot.read_json(bot.ACHIEVEMENT_LIST_FILE).get("achievements")
+    for key, a in (ach_map if isinstance(ach_map, dict) else {}).items():
+        if not isinstance(a, dict) or not str(key).isdigit() or int(key) in owned:
             continue
         have = need = None
+        desc = a.get("description") if isinstance(a.get("description"), str) else ""
         for pattern, what in ACHIEVEMENT_PROGRESS:
-            if (m := pattern.search(a.get("description") or "")) and progress.get(what) is not None:
+            if (m := pattern.search(desc)) and progress.get(what) is not None:
                 have, need = progress[what], int(m[1])
         locked.append({**a, "have": have, "need": need})
-    num = lambda v: v if isinstance(v, (int, float)) else 0  # noqa: E731
+    num = lambda v: v if bot.is_number(v) else 0  # noqa: E731
     locked.sort(key=lambda a: (-num(a.get("season")), -num(a.get("ownershipPercentage"))))
     return {"mine": [{**owned[i], "shown": i in shown} for i in order], "locked": locked}
 
@@ -1083,19 +1138,50 @@ def export_backup():
 
 
 def _valid_backup_overrides(ov):
-    for k in ("beetleboy", "social", "crafting", "bot", "hammers"):
-        if k in ov and ov[k] is not None and not isinstance(ov[k], dict):
+    for k in ("beetleboy", "social", "crafting", "bot"):
+        if k in ov and ov[k] is not None:
+            if not isinstance(ov[k], dict) or not all(isinstance(v, bool) for v in ov[k].values()):
+                return False
+    if "hammers" in ov and ov["hammers"] is not None:
+        h = ov["hammers"]
+        if not isinstance(h, dict):
+            return False
+        if "order" in h and h["order"] is not None and (not isinstance(h["order"], list) or not all(x in bot.HAMMERS for x in h["order"])):
+            return False
+        if "limits" in h and h["limits"] is not None and (not isinstance(h["limits"], dict) or not all(k in bot.HAMMERS and bot.is_number(v) and v >= 0 for k, v in h["limits"].items())):
+            return False
+        if "timing" in h and h["timing"] is not None and not isinstance(h["timing"], bool):
+            return False
+        if "off" in h and h["off"] is not None and (not isinstance(h["off"], list) or not all(x in bot.HAMMERS for x in h["off"])):
             return False
     for b in ("goal_again", "goal_paused", "always_on", "layer3"):
         if b in ov and ov[b] is not None and not isinstance(ov[b], bool):
             return False
+    if "goal" in ov and ov["goal"] is not None and not isinstance(ov["goal"], str):
+        return False
+    if "goal_set_at" in ov and ov["goal_set_at"] is not None and not bot.is_number(ov["goal_set_at"]):
+        return False
+    if "sacrifice" in ov and ov["sacrifice"] is not None and ov["sacrifice"] not in (bot.SACRIFICE, "auto", bot.PURPLE):
+        return False
     if "locked" in ov and ov["locked"] is not None:
         if not isinstance(ov["locked"], list) or not all(isinstance(x, str) for x in ov["locked"]):
             return False
     if "make" in ov and ov["make"] is not None and not bot.valid_make(ov["make"]):
         return False
-    for qk in ("make_queue", "goal_queue"):
-        if qk in ov and ov[qk] is not None and not isinstance(ov[qk], list):
+    if "steps" in ov and ov["steps"] is not None and bot.valid_steps(ov["steps"]) is None:
+        return False
+    if "make_queue" in ov and ov["make_queue"] is not None:
+        if not isinstance(ov["make_queue"], list) or not all(
+            isinstance(m, dict) and isinstance(m.get("keys"), list) and bool(m["keys"]) and all(isinstance(x, str) for x in m["keys"])
+            and (m.get("recipe") is None or (type(m.get("recipe")) is int and m["recipe"] >= 0))
+            for m in ov["make_queue"]
+        ):
+            return False
+    if "goal_queue" in ov and ov["goal_queue"] is not None:
+        if not isinstance(ov["goal_queue"], list) or not all(
+            isinstance(g, dict) and isinstance(g.get("quest"), str) and g["quest"] in quests.GOALS and isinstance(g.get("again", False), bool)
+            for g in ov["goal_queue"]
+        ):
             return False
     return True
 
@@ -1172,7 +1258,9 @@ def hammer_rack(bag, cards, settings):
 
 
 _next = {"for": None, "step": None, "wait": None}  # the craft the bot does next (or why it waits), for one game snapshot and pick
-_status_cache = {"at": 0.0, "body": b""}
+_next_lock = threading.Lock()
+_status_cache = {"at": 0.0, "body": b"", "gen": 0}
+_status_meta_lock = threading.Lock()
 _status_lock = threading.Lock()
 
 
@@ -1185,8 +1273,9 @@ _chat_attach_lock = threading.Lock()
 
 
 def _invalidate_status():
-    with _status_lock:
-        _status_cache["at"] = 0
+    with _status_meta_lock:
+        _status_cache["at"] = 0.0
+        _status_cache["gen"] += 1
 
 
 def _touch_looking(tab_id="default", alive=True, grace=0.0):
@@ -1291,23 +1380,36 @@ def sign_in_view():
     hue = bot.read_json(bot.DASH_DIR / "look.json").get("color")
     with _sign_in_lock:
         return {"signed_in": not browser.signed_out(), "running": _sign_in["running"], "step": _sign_in["step"], "error": _sign_in["error"],
-                "attempt": _sign_in["attempt"], "handle": _sign_in["handle"], "hue": hue if isinstance(hue, (int, float)) else 204}
+                "attempt": _sign_in["attempt"], "handle": _sign_in["handle"], "needs_code": False,
+                "hue": hue if isinstance(hue, (int, float)) else 204}
 
 
 def status_body():
     """The status as JSON, worked out at most once a second (so a few open tabs, or a burst of changes, don't each cost
     a full rebuild); callers wait for the one being built."""
+    with _status_meta_lock:
+        if _status_cache["body"] and time.time() - _status_cache["at"] < 1.0:
+            return _status_cache["body"]
+    comp_handle = _relay_handle()
+    comp = (relay.status(comp_handle) if comp_handle else None) or {"companion_mode": False}
     with _status_lock:
-        if time.time() - _status_cache["at"] >= 1.0:
-            _status_cache.update(body=json.dumps(status()).encode(), at=time.time())
-        return _status_cache["body"]
+        with _status_meta_lock:
+            if _status_cache["body"] and time.time() - _status_cache["at"] < 1.0:
+                return _status_cache["body"]
+            gen = _status_cache["gen"]
+        encoded = json.dumps(status(_companion=comp)).encode()
+        with _status_meta_lock:
+            _status_cache["body"] = encoded
+            _status_cache["at"] = time.time() if _status_cache["gen"] == gen else 0.0
+        return encoded
 
 
 def live_version():
     """A mark of everything the dashboard shows (the log, the game, settings, who's poked you...): it changes whenever any
     of that does, so the page can update the moment something happens."""
     files = [LOG_FILE, bot.GAME_FILE, bot.STATE_FILE, bot.OVERRIDES_FILE, bot.STATUS_FILE, bot.CRAFT_NOW_FILE, bot.FEED_US_FILE, bot.CRAFT_STATS_FILE, bot.REMOVED_FILE,
-             bot.PROFILE_EDIT_FILE, bot.CLAIM_FILE, bot.MY_ACHIEVEMENTS_FILE, bot.DASH_DIR / "social.json", bot.DASH_DIR / "views.json", bot.DASH_DIR / "quests.json"]
+             bot.PROFILE_EDIT_FILE, bot.CLAIM_FILE, bot.MY_ACHIEVEMENTS_FILE, bot.MY_PROFILE_FILE, bot.REMILIA_FEED_FILE, bot.CHAT_FILE, bot.CHAT_OUT_FILE,
+             bot.DASH_DIR / "look.json", bot.DASH_DIR / "social.json", bot.DASH_DIR / "views.json", bot.DASH_DIR / "quests.json"]
     return tuple(bot.stamp(f) for f in files)
 
 
@@ -1362,13 +1464,13 @@ def activity(pics):
     return _activity["parts"]
 
 
-def status():
+def status(_companion=None):
     now = time.time()
     state = bot.read_json(bot.STATE_FILE)
     settings = bot.load_settings()
     if not settings.get("layer3") and state.get("handle"):
         poke_due = state.get("next_slot_at")
-        if isinstance(poke_due, (int, float)) and poke_due > now + 300:
+        if bot.is_number(poke_due) and poke_due > now + 300:
             with bot.editing(bot.STATE_FILE):
                 st = bot.read_json(bot.STATE_FILE)
                 st["next_slot_at"] = now
@@ -1381,16 +1483,18 @@ def status():
     saved_views = bot.read_json(bot.DASH_DIR / "views.json")
     viewers = [{"id": v.get("id") or f"{v['handle']} {v.get('at')}", **{k: v.get(k) for k in ("handle", "name", "count", "at")},
                 "pic": v["handle"] in pics}
-               for v in saved_views.get("notes") or [] if isinstance(v, dict) and v.get("handle")]
+               for v in listed(saved_views.get("notes")) if isinstance(v, dict) and v.get("handle")]
+    comp_handle = state.get("handle") or _relay_handle()
+    comp = _companion if isinstance(_companion, dict) else ((relay.status(comp_handle) if comp_handle else None) or {"companion_mode": False})
     result = {
         "now": now,
-        "look": {"hue": look.get("color") if isinstance(look.get("color"), (int, float)) else 204,
+        "look": {"hue": look.get("color") if bot.is_number(look.get("color")) else 204,
                  "name": look.get("display_name") or look.get("displayName"), "pfp": (bot.DASH_DIR / "pfp").exists()},
         "jobs": running_jobs(),
         "needs_login": bool(state.get("needs_login")) or (not relay.active() and not browser.COOKIES_FILE.exists()),
-        "companion": relay.status(state.get("handle") or Path(bot.APP_DIR).name) or {"companion_mode": False},
+        "companion": comp,
         "handle": state.get("handle"),
-        "pokes": {"next_at": state.get("next_slot_at"), "friends": len(state.get("friends") or [])},
+        "pokes": {"next_at": state.get("next_slot_at"), "friends": len(listed(state.get("friends")))},
         "today": today_counts(),
         "totals": all_time(),
         "settings": settings_view(settings),
@@ -1401,7 +1505,7 @@ def status():
         "profile_edit": {k: v for k, v in bot.read_json(bot.PROFILE_EDIT_FILE).items() if k in ("asked_at", "done_at", "ok", "error", "field")} or None,
         "claims": claims_view(),
         "social": with_live_pokes([{**{k: n.get(k) for k in ("id", "type", "handle", "name", "count", "at", "state", "mutual")}, "pic": n["handle"] in pics}
-                                   for n in bot.read_json(bot.DASH_DIR / "social.json").get("notes", []) if isinstance(n, dict) and n.get("handle") and n.get("id")], pics),
+                                   for n in listed(bot.read_json(bot.DASH_DIR / "social.json").get("notes")) if isinstance(n, dict) and n.get("handle") and n.get("id")], pics),
         "bot": bot.read_json(bot.STATUS_FILE) or None,  # what the bot says it's doing and what's next (see report in remidex/loop.py)
         "crafting": bot.read_json(bot.CRAFT_NOW_FILE) or None,  # what crafting is doing this moment (see crafting_now in remidex/craft.py)
         "craft_check_at": state.get("craft_check_at"),  # when the bot next looks at crafting
@@ -1413,21 +1517,22 @@ def status():
     if isinstance(game, dict):
         bag = bot.Bag(game, saved.get("cards"))
         cards = bag.cards  # (only real cards: see Bag)
-        number = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+        number = bot.is_number
         cooldowns = game.get("cooldowns") if isinstance(game.get("cooldowns"), dict) else {}
         timer = lambda action: fetched + cooldowns[action] / 1000 if number(fetched) and number(cooldowns.get(action)) else None  # noqa: E731
-        used = number(game.get("beetleHuntsUsed")) or 0
-        unlock = (number(game.get("lastBeetleHuntDate")) or 0) / 1000 + bot.HUNT_RECHARGE if used >= bot.HUNTS_PER_CYCLE else None
+        used = number(game.get("beetleHuntsUsed")) and game.get("beetleHuntsUsed") or 0
+        unlock = ((game.get("lastBeetleHuntDate") if number(game.get("lastBeetleHuntDate")) else 0) / 1000 + bot.HUNT_RECHARGE) if used >= bot.HUNTS_PER_CYCLE else None
         slot3 = bool(game.get("crafting_slot3_unlocked"))
         off = state.get("craft_off") if isinstance(state.get("craft_off"), dict) else {}
         book = bot.recipe_book()[0]
         stats = bot.craft_stats()
         key = json.dumps([fetched, game.get("hammers"), bag.items, slot3, settings, off, bot._STATS["at"], bot._REMOVED["at"],
                           int(now // 60)], sort_keys=True, default=str)
-        if _next["for"] != key:  # (planning it is most of the work: only again when something it depends on changes)
-            step = bot.next_craft(bag, slot3, settings, off)
-            _next.update({"for": key, "step": step, "wait": bot.craft_wait(bag, slot3, settings, off) if not step else None})
-        step = _next["step"]
+        with _next_lock:
+            if _next["for"] != key:  # (planning it is most of the work: only again when something it depends on changes)
+                step = bot.next_craft(bag, slot3, settings, off)
+                _next.update({"for": key, "step": step, "wait": bot.craft_wait(bag, slot3, settings, off) if not step else None})
+            step, next_wait = _next["step"], _next["wait"]
         result["game"] = {
             "level": game.get("level"), "xp": game.get("xp"),
             "xp_bar": level_progress(game["level"], game["xp"]) if isinstance(game.get("level"), int) and isinstance(game.get("xp"), int) else None,
@@ -1438,7 +1543,7 @@ def status():
             "items": all_items(bag, cards),
             "rack": hammer_rack(bag, cards, settings),
             "next_craft": " ".join(bot.describe_craft(bag, *step[1:5])).replace(" (", "\n(") if step else None,
-            "wait": _next["wait"],
+            "wait": next_wait,
             "tin_made": (stats.get(bot.TIN_HAMMER_CRAFT) or {}).get("n", 0),  # Tin Hammers made, by the bot and by you on the site
             "craft_off": sorted(label for label, until in off.items() if number(until) and now < until < now + bot.FOR_GOOD / 2),  # not the removed ones
             "discovered": len(cards),
@@ -1456,9 +1561,10 @@ def status():
             item["locked"] = item["key"] in settings["locked"]
             item["only_one"] = one_of_a_kind_owned(item, bag, slot3)  # you can't make another
         done_file = bot.DASH_DIR / "quests.json"
-        done = bot.read_json(done_file).get("done", {})
+        raw_done = bot.read_json(done_file).get("done")
+        done = raw_done if isinstance(raw_done, dict) else {}
         midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        viewers_today = len({v["handle"] for v in viewers if (v["at"] or 0) >= midnight})
+        viewers_today = len({v["handle"] for v in viewers if number(v.get("at")) and v["at"] >= midnight})
         result["quests"], changed = quests.check(items, game, state, viewers_today, done, {**result["totals"], "streak": result["game"]["streak"]})
         found = {i["key"] for i in items if i["discovered"] or i["count"] > 0}
         owned = {i["key"] for i in items if i["count"] > 0}
@@ -1691,14 +1797,16 @@ class Handler(BaseHTTPRequestHandler):
         elif art and (found := item_art(art[1])):
             (body, kind), cache = found, "max-age=3600"
         elif (badge := ACHIEVEMENT.match(self.path)) and (body := fetch_once(ACHIEVEMENT_ART.format(int(badge[1])), bot.DASH_DIR / "achievements" / f"{int(badge[1]):03d}.png")):
-            kind, cache = image_type(body), "max-age=86400"
+            kind, cache = image_type(body) or "image/png", "max-age=86400"
         elif art:  # no picture anywhere yet: a plain stand-in rather than an error
             body, kind, cache = NO_ART, "image/svg+xml", "max-age=600"
         elif self.path == "/favicon.ico" and (found := item_art("green")):
             (body, kind), cache = found, "max-age=86400"
-        elif self.path == "/recipes.json" and (book := bot.recipe_book()[0]):  # without the recipes the game said don't exist
-            body = json.dumps({**book, "recipes": [{k: v for k, v in r.items() if k != "_label"} for r in book["recipes"]]}).encode()
-            kind, cache = "application/json", "no-cache"
+        elif self.path == "/recipes.json":
+            with bot._BOOK_LOCK:
+                if book := bot.recipe_book()[0]:  # without the recipes the game said don't exist
+                    body = json.dumps({**book, "recipes": [{k: v for k, v in r.items() if k != "_label"} for r in book["recipes"]]}).encode()
+                    kind, cache = "application/json", "no-cache"
         elif self.path == "/api/me" or self.path == "/api/me?fresh=1":
             body, kind = json.dumps(me_live(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
         elif self.path == "/api/backup":
@@ -1713,20 +1821,21 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/remilia-activity":
             body, kind = json.dumps(remilia_activity()).encode(), "application/json"
         elif self.path == "/api/companion/status":
-            body, kind = json.dumps(relay.status(bot.read_json(bot.STATE_FILE).get("handle") or Path(bot.APP_DIR).name) or {"companion_mode": False}).encode(), "application/json"
+            comp_h = _relay_handle()
+            body, kind = json.dumps((relay.status(comp_h) if comp_h else None) or {"companion_mode": False}).encode(), "application/json"
         elif self.path in ("/api/trophies", "/api/trophies?fresh=1"):
             body, kind = json.dumps(trophy_case(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
         elif (trophy := TROPHY_ICON.match(self.path)) and (body := trophy_picture(int(trophy[1]))):
-            kind, cache = image_type(body), "max-age=3600"
+            kind, cache = image_type(body) or "image/webp", "max-age=3600"
         elif (shelf := SHELF_TEXTURE.match(self.path)) and (body := shelf_texture(shelf[1])):
-            kind, cache = image_type(body), "max-age=3600"
+            kind, cache = image_type(body) or "image/webp", "max-age=3600"
         elif (viewer := VIEWER.match(self.path)) and (body := person_picture(viewer[1])):
-            kind, cache = image_type(body), "max-age=3600"
+            kind, cache = image_type(body) or "application/octet-stream", "max-age=3600"
         elif (pic := PIC.match(self.path)) and (body := remilia_picture(urllib.parse.unquote(pic[1]))):
             kind, cache = image_type(body), "max-age=86400"
         elif self.path == "/pfp" and (body := _read_bytes_safe(bot.DASH_DIR / "pfp")):
-            kind = image_type(body)
-        if body is None:
+            kind = image_type(body) or "application/octet-stream"
+        if body is None or not kind:
             self.send_error(404)
             return
         self.send_response(200)
@@ -1869,7 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
         if action not in bot.CLAIMS:
             self.send_error(400)
             return
-        if bot.read_json(bot.STATE_FILE).get("needs_login") or not browser.COOKIES_FILE.exists():
+        if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
             self.send_error(409)
             return
         with bot.editing(bot.CLAIM_FILE):
@@ -1894,12 +2003,16 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(action, str) or action not in SWITCHES or not isinstance(auto, bool):
                 self.send_error(400)
                 return
-            overrides.setdefault(SWITCHES[action], {})[action] = auto
+            grp = SWITCHES[action]
+            if not isinstance(overrides.get(grp), dict):
+                overrides[grp] = {}
+            overrides[grp][action] = auto
             if action in ("pokes", "friend_requests") and auto:
                 with bot.editing(bot.STATE_FILE):
                     st = bot.read_json(bot.STATE_FILE)
                     st.pop("rest_until", None)
-                    st["next_slot_at"] = min(st.get("next_slot_at", 0), time.time())
+                    cur_slot = st.get("next_slot_at")
+                    st["next_slot_at"] = min(cur_slot, time.time()) if bot.is_number(cur_slot) else time.time()
                     bot.write_json(bot.STATE_FILE, st)
         elif self.path == "/api/hammers":
             order, limits, timing, off = request.get("order"), request.get("limits"), request.get("timing", True), request.get("off", [])
@@ -1911,7 +2024,8 @@ class Handler(BaseHTTPRequestHandler):
             overrides["hammers"] = {"order": order, "limits": limits, "timing": timing, "off": sorted(set(off))}
         elif self.path == "/api/pause":
             task, paused = request.get("task"), request.get("paused")
-            if task not in ("make", "quest") or not isinstance(paused, bool) or not overrides.get("make" if task == "make" else "goal"):
+            has_task = isinstance(overrides.get("make"), dict) if task == "make" else bool(overrides.get("goal"))
+            if task not in ("make", "quest") or not isinstance(paused, bool) or not has_task:
                 self.send_error(400)
                 return
             if task == "make":
@@ -2084,34 +2198,34 @@ class Handler(BaseHTTPRequestHandler):
         """GET /rmedia/<id>: a video from RemiliaNET's chat (they're public), passed through as it comes, a part at a time
         when the page's player asks for one, so it plays and skips ahead without being kept here."""
         asked = self.headers.get("Range")
-        headers = {"User-Agent": bot.USER_AGENT, **({"Range": asked} if asked and re.fullmatch(r"bytes=\d*-\d*", asked) else {})}
+        headers = {"User-Agent": bot.USER_AGENT, **({"Range": asked} if asked and re.fullmatch(r"bytes=(?:\d+-\d*|-\d+)", asked) else {})}
         started = False
-        if relay.active():
-            h = bot.read_json(bot.STATE_FILE).get("handle") or Path(bot.APP_DIR).name
+        if relay.active() and (h := _relay_handle()):
             st, resp_hdrs, raw, cf, err = relay.request(h, "GET", f"{bot.SITE}/media/{media_id}", headers=headers, timeout=20)
             if cf or err or st not in (200, 206):
                 self.send_error(416 if st == 416 else 404 if st == 404 else 502)
                 return
-            lower_hdrs = {k.lower(): v for k, v in resp_hdrs.items()}
-            kind = lower_hdrs.get("content-type", "").split(";")[0]
+            lower_hdrs = {str(k).lower(): v for k, v in resp_hdrs.items()}
+            kind = str(lower_hdrs.get("content-type") or "").split(";")[0].strip().lower()
             if not (kind.startswith("video/") or kind == "application/octet-stream"):
                 self.send_error(404)
                 return
             self.send_response(st)
             self.send_header("Content-Type", kind if kind.startswith("video/") else "video/mp4")
-            for name in ("Content-Length", "Content-Range", "Accept-Ranges"):
+            self.send_header("Content-Length", str(len(raw)))
+            for name in ("Content-Range", "Accept-Ranges"):
                 if lower_hdrs.get(name.lower()):
                     self.send_header(name, lower_hdrs[name.lower()])
             self.send_header("Cache-Control", "max-age=86400")
             self.end_with_safe_headers()
             try:
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return
         try:
             with urllib.request.urlopen(urllib.request.Request(f"{bot.SITE}/media/{media_id}", headers=headers), timeout=20) as r:
-                kind = (r.headers.get("Content-Type") or "").split(";")[0]
+                kind = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if not (kind.startswith("video/") or kind == "application/octet-stream"):  # (some come as a plain file: still a video)
                     self.send_error(404)
                     return

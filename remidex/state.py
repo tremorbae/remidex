@@ -1,11 +1,13 @@
 """What the bot writes down for the dashboard: the game state, the history, pictures and notes."""
 
+import http.client
 import os
 import sqlite3
 import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime, timezone
 
 import quests
 import store
@@ -100,6 +102,25 @@ def _write_bytes_atomic(path, data):
         raise
 
 
+def _looks_like_html(data):
+    return isinstance(data, (bytes, bytearray)) and data.lstrip()[:16].lower().startswith((b"<!doctype", b"<html"))
+
+
+def _note_ts(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return (val / 1000.0) if val > 1e11 else float(val)
+    if isinstance(val, str):
+        try:
+            s = val.rstrip("Z")
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def cache_for_dashboard(site):
     """Saves what the dashboard shows but can't fetch itself, since it needs your sign-in: your theme and profile
     picture, and the icon and card art of each item you've found. Only fetches what's new or missing."""
@@ -109,12 +130,22 @@ def cache_for_dashboard(site):
     DASH_DIR.mkdir(parents=True, exist_ok=True)
     saved = read_json(DASH_DIR / "look.json")
     pfp_url = look.get("profile_pic_url") or look.get("pfpUrl")
-    if pfp_url and (pfp_url != (saved.get("profile_pic_url") or saved.get("pfpUrl")) or not (DASH_DIR / "pfp").exists()):
+    saved_pfp = saved.get("profile_pic_url") or saved.get("pfpUrl")
+    look_to_save = dict(look)
+    if pfp_url and (pfp_url != saved_pfp or not (DASH_DIR / "pfp").exists()):
         picture = site.download(pfp_url)
-        if picture:
+        if picture and not _looks_like_html(picture):
             _write_bytes_atomic(DASH_DIR / "pfp", picture)
-    if look != saved:
-        write_json(DASH_DIR / "look.json", look)
+        elif (DASH_DIR / "pfp").exists() and saved_pfp:
+            # Keep previous pfpUrl in look.json so the next run retries fetching the updated avatar.
+            look_to_save.pop("profile_pic_url", None)
+            look_to_save.pop("pfpUrl", None)
+            if "profile_pic_url" in saved:
+                look_to_save["profile_pic_url"] = saved["profile_pic_url"]
+            elif "pfpUrl" in saved:
+                look_to_save["pfpUrl"] = saved["pfpUrl"]
+    if look_to_save != saved:
+        write_json(DASH_DIR / "look.json", look_to_save)
 
     snapshot = read_json(GAME_FILE)
     icons, art = DASH_DIR / "icons", DASH_DIR / "cards"
@@ -122,6 +153,7 @@ def cache_for_dashboard(site):
     art.mkdir(exist_ok=True)
     missing = read_json(DASH_DIR / "missing.json")  # pictures the site didn't have: {path: when it last said so}
     fetched, before = 0, dict(missing)
+    download_checked = getattr(site, "download_checked", None)
     for key, card in (snapshot.get("cards") or {}).items():
         if not key.replace("_", "").isalnum():
             continue
@@ -131,12 +163,15 @@ def cache_for_dashboard(site):
             if (fetched >= ICONS_PER_RUN or not isinstance(path, str) or not path.startswith("/") or local.exists()
                     or time.time() - missing.get(path, 0) < ART_RETRY):
                 continue
-            picture = site.download(path)
+            if callable(download_checked):
+                picture, dl_status = download_checked(path)
+            else:
+                picture, dl_status = site.download(path), None
             fetched += 1
-            if picture:
+            if picture and not _looks_like_html(picture):
                 _write_bytes_atomic(local, picture)
                 missing.pop(path, None)
-            else:
+            elif dl_status is None or dl_status in (404, 410):
                 missing[path] = time.time()
     if missing != before:
         write_json(DASH_DIR / "missing.json", missing)
@@ -158,11 +193,11 @@ def save_picture(site, handle, url):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as r:
                 picture = r.read(10 * 1024 * 1024)
-        except OSError:
+        except (OSError, http.client.HTTPException, ValueError):
             picture = None
     else:
         return False
-    if picture:
+    if picture and not _looks_like_html(picture):
         _write_bytes_atomic(local, picture)
     return True
 
@@ -183,13 +218,14 @@ def read_notes(site, kind, saved, first=None):
             content = as_dict(note.get("content"))
             person, note_id = as_dict(content.get("from")), note.get("_id")
             info = parse_user(person)
-            if not info or not note_id:
+            if not info or not isinstance(note_id, (str, int)) or isinstance(note_id, bool) or not note_id:
                 continue
             handle, name, pfp = info
-            count = content.get("count") or 1
-            started, touched = (note.get("createdAt") or 0) / 1000, min((note.get("updatedAt") or 0) / 1000, time.time())
+            raw_count = content.get("count")
+            count = raw_count if type(raw_count) is int and raw_count > 0 else 1
+            started, touched = _note_ts(note.get("createdAt")), min(_note_ts(note.get("updatedAt")), time.time())
             old = saved.get(note_id)
-            if old and old["count"] == count:
+            if isinstance(old, dict) and old.get("count") == count and isinstance(old.get("at"), (int, float)):
                 at = old["at"]  # nothing new, even if reading it on the site touched it
             elif old or note.get("state") != "read":
                 at = max(touched, started)  # something new: the last of it is when the notification last changed

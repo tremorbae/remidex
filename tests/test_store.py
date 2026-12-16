@@ -129,4 +129,28 @@ store.import_snapshot(snap, restored_db)
 store.DB_FILE = restored_db
 ok(store.totals()["pokes"] == 5 and store.totals()["hunts"] == 4 and store.streak() == 7,
    f"import_snapshot preserves max counts and streak ({store.totals()}, streak={store.streak()})")
+
+# ---- Batch 3: record_views preserves active ids when pruning > 2000, streak() tolerates corrupt value, trim_log rotates cleanly
+views_cap_db = tmp / "views_cap.db"
+store.DB_FILE = views_cap_db
+batch_old = [("active_view", 5, day0)] + [(f"old_{i}", 1, day0) for i in range(2050)]
+store.record_views(batch_old)
+before_total = store.totals()["viewed_you"]
+store.record_views([("active_view", 5, day0), ("old_0", 1, day0)])
+ok(store.totals()["viewed_you"] == before_total,
+   f"record_views does not evict active ids and double-count ({store.totals()['viewed_you']} == {before_total})")
+db_corrupt = store.connect(views_cap_db)
+store.set_meta(db_corrupt, "streak", "corrupt")
+db_corrupt.close()
+ok(store.streak() is None, "streak() returns None safely on non-numeric metadata")
+
+trim_path = tmp / "trim.log"
+lines_data = b"".join(f"2026-10-12 09:00:{i % 60:02d} ~friend{i}: poked.\n".encode() for i in range(40))
+trim_path.write_bytes(lines_data)
+trimmed_db = tmp / "trim.db"
+store.DB_FILE = trimmed_db
+store.ingest_log(trim_path)
+did_trim = store.trim_log(trim_path, most=400, keep=200)
+ok(did_trim and trim_path.with_name("trim.log.old").exists() and trim_path.stat().st_size < len(lines_data),
+   f"trim_log rotates prefix to .old safely ({did_trim})")
 ok.done()

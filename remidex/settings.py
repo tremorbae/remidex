@@ -1,5 +1,8 @@
 """The dashboard's switches and picks (saved in overrides.json)."""
 
+import math
+import threading
+
 from remidex.core import HAMMERS, OVERRIDES_FILE, PURPLE, SACRIFICE, read_json, stamp
 
 
@@ -16,14 +19,15 @@ SESSION_REST = (20 * 60, 30 * 60)  # legacy batch rest
 LAYER_3 = False  # Layer 3 (batch limits and 20-30m rests) is removed: continuous poking for all due users
 HAMMER_LIMIT = 25  # a hammer smashes while its break chance is under this, unless its own limit is set on the dashboard
 def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def valid_make(make):
     """An Auto make picked on the dashboard: {"keys": what to make, "recipe": which recipe or None, "set_at", "start",
     "paused": whether it's on hold}."""
     return (isinstance(make, dict) and isinstance(make.get("keys"), list) and bool(make["keys"])
-            and all(isinstance(k, str) for k in make["keys"]) and (make.get("recipe") is None or type(make.get("recipe")) is int)
+            and all(isinstance(k, str) for k in make["keys"])
+            and (make.get("recipe") is None or (type(make.get("recipe")) is int and make["recipe"] >= 0))
             and is_number(make.get("start")) and is_number(make.get("set_at")) and isinstance(make.get("paused", False), bool))
 
 
@@ -72,7 +76,7 @@ def load_settings(path=None):
         "sacrifice": overrides["sacrifice"] if overrides.get("sacrifice") in (SACRIFICE, PURPLE) else "auto",  # Crafting Beetles in Analytics: what every smash sacrifices (see pick_sacrifice)
         "max_break_chance": HAMMER_LIMIT,
         "hammer_order": list(dict.fromkeys(order + HAMMERS)),
-        "hammer_limits": {h: limits[h] if is_number(limits.get(h)) else HAMMER_LIMIT for h in HAMMERS},
+        "hammer_limits": {h: limits[h] if is_number(limits.get(h)) and limits[h] >= 0 else HAMMER_LIMIT for h in HAMMERS},
         "hammer_timing": picked.get("timing") is not False,
         "hammer_off": [h for h in HAMMERS if h in (picked.get("off") if isinstance(picked.get("off"), list) else [])],  # never smashed with (still upgraded)
         "locked": sorted({k for k in overrides["locked"] if isinstance(k, str)}) if isinstance(overrides.get("locked"), list) else [],  # items switched off on the dashboard: the bot never uses them
@@ -81,11 +85,13 @@ def load_settings(path=None):
 
 
 _SETTINGS = {"key": None, "value": None}
+_SETTINGS_LOCK = threading.Lock()
 
 
 def current_settings():
     """load_settings, but read again only when what the dashboard saved has changed."""
     key = stamp(OVERRIDES_FILE)
-    if key != _SETTINGS["key"] or _SETTINGS["value"] is None:  # (None: not read yet, which no file at all would look like)
-        _SETTINGS.update(key=key, value=load_settings())
-    return _SETTINGS["value"]
+    with _SETTINGS_LOCK:
+        if key != _SETTINGS["key"] or _SETTINGS["value"] is None:  # (None: not read yet, which no file at all would look like)
+            _SETTINGS.update(key=key, value=load_settings())
+        return _SETTINGS["value"]

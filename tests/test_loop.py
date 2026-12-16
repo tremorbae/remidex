@@ -202,9 +202,16 @@ pb.changed(paths["OVERRIDES_FILE"])
 pb.write_json(paths["LOOKING_FILE"], {"at": clock["t"]})
 pb.write_json(paths["STATE_FILE"], {**fresh_state(), "rounds_failed": 2, "rest_until": clock["t"] + 120})
 ok(not loop.round_wanted(tmp), "during error backoff, open dashboard does not restart round every tick")
+ok(loop.chrome_due_in({"rest_until": clock["t"] + 120}, {"pokes": False, "friend_requests": False, "layer3": False}) > 0,
+   "chrome_due_in honors rest_until even when layer3 is False")
 clock["t"] += 121
 pb.write_json(paths["LOOKING_FILE"], {"at": clock["t"]})
 ok(loop.round_wanted(tmp) is True, "once error backoff expires, open dashboard resumes")
+
+fail_state = {"failures_in_a_row": loop.STOP_AFTER_FAILURES, "next_poke_at": {}}
+did_stop = loop.schedule_next(fail_state, {"layer3": False, "gap": (4, 10), "rest": (30, 60)}, clock["t"])
+ok(did_stop is True and fail_state["next_slot_at"] >= clock["t"] + 180,
+   f"schedule_next honors STOP_AFTER_FAILURES backoff when layer3 is False ({did_stop}, {fail_state['next_slot_at'] - clock['t']:.0f}s)")
 settings_module.LAYER_3 = True
 
 paths["LOOKING_FILE"].unlink(missing_ok=True)

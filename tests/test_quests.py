@@ -49,4 +49,22 @@ ok(pb.quest_title("mars_rhino") == "Red Planet" and pb.quest_title("nope") == "n
 ok(len(quests.GOALS["trophy_5"]) == 5, f"trophy_5 targets 5 trinkets ({quests.GOALS['trophy_5']})")
 ok(len(quests.GOALS["species_10"]) < len(quests.SPECIES_ORDER) and len(quests.GOALS["species_20"]) < len(quests.SPECIES_ORDER),
    "species_10 and species_20 do not list every species")
+
+# ---- Batch 3: tier/count goal_needs completion and sacrifice preservation in craftable
+all_beetle_keys = {k for k, v in catalog.items() if v.get("category") == 2}
+ok(quests.goal_needs("mithril", {"pillbug"}, set(), False, all_beetle_keys) == []
+   and quests.goal_needs("diamond", {"golden"}, set(), False, all_beetle_keys) == []
+   and quests.goal_needs("species_10", set(list(all_beetle_keys)[:10]), set(), False, all_beetle_keys) == [],
+   "goal_needs respects tier-equivalent and count-equivalent completion when again=False")
+smash_book = {"groups": {"beetle": {"keys": ["green", "ladybug"]}},
+              "recipes": [{"mode": "smash", "in": ["@beetle", "pinecone"], "out": ["monarch"]}]}
+smash_items = [
+    {"key": "green", "category": 2, "tier": 1, "discovered": True, "count": 1},
+    {"key": "ladybug", "category": 2, "tier": 3, "discovered": True, "count": 1},
+    {"key": "pinecone", "category": 6, "tier": 4, "discovered": True, "count": 1},
+    {"key": "hammer_t1", "category": 4, "tier": 2, "discovered": True, "count": 1},
+]
+smash_rows, smash_marks = quests.craftable(smash_book, smash_items, {"crafting_slot3_unlocked": True})
+ok(len(smash_rows) == 1 and "ladybug" in smash_rows[0]["uses"] and "monarch" in smash_marks,
+   f"craftable reserves sacrifice beetle instead of spending green in @beetle slot ({smash_rows})")
 ok.done()

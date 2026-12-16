@@ -1,6 +1,7 @@
 """Pokes, friend requests, the activity feed, and looking at profiles."""
 
 import collections
+import http.client
 import json
 import random
 import socket
@@ -149,13 +150,14 @@ def friends_page(body):
 
 def fetch_friends(site, handle):
     friends = []
+    call = getattr(site, "signed_api", site.api)
     for page in range(1, 1000):
         if page > 1:
             site.wait(DELAY)
         query = urllib.parse.urlencode({"username": handle, "page": page, "limit": 50})
         status, body = 0, None
         for attempt in range(3):
-            status, body = site.api("GET", f"/api/profile/friends?{query}")
+            status, body = call("GET", f"/api/profile/friends?{query}")
             if status != 429 or attempt == 2:
                 break
             site.wait(RATE_LIMIT_BACKOFF)
@@ -163,7 +165,7 @@ def fetch_friends(site, handle):
             raise RuntimeError(f"could not load friends page {page} (HTTP {status})")
         handles, more = friends_page(body)
         friends += handles
-        if not more:
+        if not more or not handles:
             return friends
     raise RuntimeError("friend list never ended")
 
@@ -181,22 +183,24 @@ def poke(site, friend, next_poke_at):
             site.restore_sign_in()
             continue
         if status == 429:
-            # Either this friend's 24h cooldown or a general rate limit; their profile tells which, and how long is left.
+            # Either this friend's 24h cooldown or a general rate limit; check once without amplifying 429s.
             profile_status, profile = look_up(site, friend)
             viewer = as_dict(as_dict(profile).get("viewerContext"))
             if profile_status == 200 and viewer.get("canPoke") is False:
                 remaining = viewer.get("pokeCooldownSeconds") or 0
                 next_poke_at[friend] = time.time() + (min(remaining, COOLDOWN) + 5 if remaining > 0 else UNKNOWN_COOLDOWN_RETRY)
                 return "cooldown"
-            if profile_status != 429 and attempt == 0:
+            if profile_status not in (0, 403, 429) and attempt == 0:
                 site.wait(RATE_LIMIT_BACKOFF)
                 continue
             log(f"~{friend}: rate limited (HTTP 429); backing off.")
-            next_poke_at[friend] = time.time() + FAILED_RETRY
+            next_poke_at[friend] = time.time() + 300
             return "failed"
 
         log(f"~{friend}: failed with {http_error(status, body)}")
-        next_poke_at[friend] = time.time() + FAILED_RETRY
+        cf_hit = status == 403 and isinstance(body, dict) and bool(body.get("cf_challenge"))
+        if status != 0 and not cf_hit:
+            next_poke_at[friend] = time.time() + FAILED_RETRY
         return "failed"
 
 
@@ -303,9 +307,11 @@ def accept_requests(site, state):
     if time.time() < state.get("accept_check_at", 0):
         return
     state["accept_check_at"] = time.time() + VIEWS_CHECK
-    status, body = site.api("GET", "/api/profile/friends/incoming?page=1&limit=50")
+    call = getattr(site, "signed_api", site.api)
+    status, body = call("GET", "/api/profile/friends/incoming?page=1&limit=50")
     if status == 429:
         log("Friends: rate limited while checking incoming friend requests; trying again later.")
+        write_json(STATE_FILE, state)
         return
     if status != 200 or not isinstance(body, dict):
         return
@@ -318,7 +324,7 @@ def accept_requests(site, state):
         if not info:
             continue
         handle, _, pfp = info
-        status, answer = site.api("POST", "/api/friendship/accept", {"username": handle})
+        status, answer = call("POST", "/api/friendship/accept", {"username": handle})
         if 200 <= status < 300:
             state.setdefault("friend_requested", {}).pop(handle, None)
             _record_friend(state, handle)
@@ -374,10 +380,12 @@ def poke_next(site, state, settings):
     """Pokes one person: the friend whose cooldown ended longest ago, or else someone else who is due
     (or, with friends_first off, anyone due at random).
     Returns when the poke was sent (with pokes on manual: the friend request), or None if nobody was poked."""
-    handle = site.require_sign_in()
-    if state.get("handle") != handle:
+    handle = (site.require_sign_in() or "").strip().lstrip("~").lower()
+    if (state.get("handle") or "").strip().lstrip("~").lower() != handle:
         # First run, or signed in as someone else: start a fresh schedule.
         state.clear()
+        state["handle"] = handle
+    elif state.get("handle") != handle:
         state["handle"] = handle
     state.pop("needs_login", None)
     next_poke_at = state.setdefault("next_poke_at", {})
@@ -386,14 +394,15 @@ def poke_next(site, state, settings):
     for h in [k for k, v in next_poke_at.items() if not isinstance(v, (int, float)) or v <= now]:
         del next_poke_at[h]
 
-    friends = state.get("friends") or []
+    friends = [h for h in (state.get("friends") or []) if isinstance(h, str)]
     fetched_at = state.get("friends_fetched_at", 0)
     if (not friends and not fetched_at) or now - fetched_at >= FRIENDS_REFRESH:
         try:
             friends = fetch_friends(site, handle)
             state["friends"], state["friends_fetched_at"] = friends, time.time()
             requested = state.setdefault("friend_requested", {})
-            for who in [h for h in friends if h in requested]:  # the site doesn't say when someone accepts, but here they are
+            friends_lower = {f.lower() for f in friends}
+            for who in [h for h in requested if h.lower() in friends_lower]:  # the site doesn't say when someone accepts, but here they are
                 del requested[who]
                 log(f"~{who} (friend): accepted your friend request.")
         except RuntimeError as e:
@@ -411,10 +420,12 @@ def poke_next(site, state, settings):
         now = time.time()
         return [h for _, _, h in sorted((next_poke_at.get(h, 0), random.random(), h) for h in people if next_poke_at.get(h, 0) <= now)]
 
-    not_others = set(friends) | {handle}
-    others = set(read_json(EVERYONE_FILE).get("known", [])) - not_others
+    friends_lower = {f.lower() for f in friends}
+    not_others = friends_lower | {handle}
+    known_raw = [h for h in (read_json(EVERYONE_FILE).get("known") or []) if isinstance(h, str)]
+    others = {h for h in known_raw if h.lower() not in not_others}
     if (settings["pokes"] or settings["friend_requests"]) and len(due(others)) < DISCOVER_BELOW and time.time() >= _DISCOVER_UNTIL["at"]:  # nothing to find them for otherwise
-        others = discover(site, state) - not_others
+        others = {h for h in discover(site, state) if h.lower() not in not_others}
     friends_due, others_due = due(friends), due(others)
     queue = friends_due + others_due
     if not settings["friends_first"]:
@@ -428,7 +439,7 @@ def poke_next(site, state, settings):
         state["failures_in_a_row"] = state.get("failures_in_a_row", 0) + 1 if result == "failed" else 0
         write_json(STATE_FILE, state)
         if result != "cooldown":
-            kind = "friend" if target in friends else "other"
+            kind = "friend" if target.lower() in friends_lower else "other"
             if result == "poked":
                 counts["pokes"] += 1
                 if kind == "other" and settings["friend_requests"]:
@@ -467,6 +478,9 @@ def ask_next(site, state, others_due, counts):
         return None
     asked[target] = now
     outcome = ask_friend(site, target, state, counts)
+    if outcome.startswith(("couldn't check friendship", "couldn't accept")) or any(code in outcome for code in ("HTTP 429", "HTTP 0", "cf_challenge")):
+        asked.pop(target, None)
+        write_json(STATE_FILE, state)
     log(f"~{target} (other): {outcome} (pokes are on manual). Today: {counts['pokes']} pokes, {counts['friend_requests']} friend requests.")
     return now
 
@@ -485,13 +499,15 @@ def feed_handles(event):
 
 def discover(site, state):
     """Finds more people by reading public friend lists, starting from your friends and anyone the activity feed shows."""
+    me = (state.get("handle") or "").strip().lstrip("~").lower()
     everyone = read_json(EVERYONE_FILE)
-    known = set(everyone.get("known", []))
-    crawled = set(everyone.get("crawled", []))
-    known |= set(state.get("friends", [])) | set(store.feed_recent())
-    known.discard(state["handle"])
+    known = {h.lower() for h in (everyone.get("known") or []) if isinstance(h, str)}
+    crawled = {h.lower() for h in (everyone.get("crawled") or []) if isinstance(h, str)}
+    friends_lower = {h.lower() for h in (state.get("friends") or []) if isinstance(h, str)}
+    known |= friends_lower | {h.lower() for h in store.feed_recent() if isinstance(h, str)}
+    known.discard(me)
     pages = 0
-    for handle in sorted(known - crawled, key=lambda h: (h not in state.get("friends", []), random.random())):
+    for handle in sorted(known - crawled, key=lambda h: (h not in friends_lower, random.random())):
         if pages >= CRAWL_PAGES_PER_RUN:
             break
         quoted = urllib.parse.quote(handle, safe="")
@@ -501,7 +517,7 @@ def discover(site, state):
             site.wait(DELAY)
             if status == 429:
                 _DISCOVER_UNTIL["at"] = time.time() + 300
-                known.discard(state["handle"])
+                known.discard(me)
                 if len(known) > MAX_EVERYONE:
                     known = set(sorted(known)[-MAX_EVERYONE:])
                 crawled &= known
@@ -511,11 +527,11 @@ def discover(site, state):
             if status != 200:
                 break
             handles, more = friends_page(body)
-            known |= set(handles)
-            if not more or pages >= CRAWL_PAGES_PER_RUN:
+            known |= {h.lower() for h in handles}
+            if not more or not handles or pages >= CRAWL_PAGES_PER_RUN:
                 break
         crawled.add(handle)
-    known.discard(state["handle"])
+    known.discard(me)
     if len(known) > MAX_EVERYONE:
         known = set(sorted(known)[-MAX_EVERYONE:])
     crawled &= known
@@ -524,32 +540,51 @@ def discover(site, state):
 
 
 _PEOPLE = {"at": 0.0, "files": {}}
+_PEOPLE_LOCK = threading.Lock()
+_SHARE_LOCK = threading.Lock()
+_RECENT_IDS = collections.deque(maxlen=256)
 
 
 def news_files():
     """Where news about each bot's person goes: {their RemiliaNET handle: their FEED_US_FILE}, for everyone. Looked at
     again every minute (someone new signs up, say)."""
-    if time.time() - _PEOPLE["at"] > 60:
-        found = {read_json(home / STATE_FILE.name).get("handle"): home / FEED_US_FILE.name for home in homes()}
-        _PEOPLE.update(at=time.time(), files={h: f for h, f in found.items() if isinstance(h, str) and h})
-    return _PEOPLE["files"]
+    with _PEOPLE_LOCK:
+        if time.time() - _PEOPLE["at"] > 60:
+            files = {}
+            for home in homes():
+                raw = read_json(home / STATE_FILE.name).get("handle")
+                if isinstance(raw, str) and (clean := raw.strip().lstrip("~").lower()):
+                    files[clean] = home / FEED_US_FILE.name
+            _PEOPLE.update(at=time.time(), files=files)
+        return dict(_PEOPLE["files"])
 
 
 def share_feed(events, now, recent):
     """What one message from the activity feed means: who it shows (lately active, for profile views and finding people),
     RemiliaNET's newest activity for the dashboards (recent: the newest events), and news for each person it's about
     (not what they did themselves), for their bot to look at right away and their dashboard to show."""
-    recent.extend({**e, "seen_at": now} for e in events if isinstance(e, dict))
-    write_json(REMILIA_FEED_FILE, {"events": list(recent), "at": now})
+    with _SHARE_LOCK:
+        deduped = []
+        for e in events:
+            if not isinstance(e, dict):
+                continue
+            eid = e.get("id")
+            if isinstance(eid, (str, int)) and not isinstance(eid, bool):
+                if eid in _RECENT_IDS:
+                    continue
+                _RECENT_IDS.append(eid)
+            deduped.append(e)
+        if not deduped:
+            return
+        recent.extend({**e, "seen_at": now} for e in deduped)
+        write_json(REMILIA_FEED_FILE, {"events": list(recent), "at": now})
     try:
-        store.feed_touch(set(feed_handles(events)))
+        store.feed_touch(set(feed_handles(deduped)))
     except sqlite3.Error as e:
         log(f"History: couldn't note who the feed showed ({e}).")
     for handle, path in news_files().items():
         theirs = []
-        for e in events:
-            if not isinstance(e, dict):
-                continue
+        for e in deduped:
             if handle not in set(feed_handles(e)):
                 continue
             sender_h = (user_handle(e.get("from")) or "").lower()
@@ -557,7 +592,10 @@ def share_feed(events, now, recent):
                 theirs.append(e)
         if theirs:
             with editing(path):
-                news = (read_json(path).get("events") or []) + [{**e, "seen_at": now} for e in theirs]
+                existing = read_json(path).get("events") or []
+                seen_ids = {ev.get("id") for ev in existing if isinstance(ev, dict) and isinstance(ev.get("id"), (str, int)) and not isinstance(ev.get("id"), bool)}
+                fresh = [{**e, "seen_at": now} for e in theirs if not (isinstance(e.get("id"), (str, int)) and e.get("id") in seen_ids)]
+                news = existing + fresh
                 write_json(path, {"events": news[-40:], "at": now})
 
 
@@ -582,31 +620,35 @@ def watch_feed():
             recent.extend(e for e in existing if isinstance(e, dict))
     except Exception:
         pass
-    while True:
-        try:
-            request = urllib.request.Request(FEED_URL, headers={"User-Agent": USER_AGENT, "Accept": "text/event-stream"})
-            with urllib.request.urlopen(request, timeout=FEED_IDLE_TIMEOUT) as stream:
-                drops = 0
-                for raw in stream:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        events = json.loads(line[5:])
-                        events = events if isinstance(events, list) else [events]
-                    except ValueError:
-                        continue  # one garbled message: skip it, keep the connection
-                    share_feed(events, time.time(), recent)
-        except socket.timeout:
-            time.sleep(FEED_RECONNECT)
-            continue  # a quiet feed; just reconnect
-        except (OSError, ValueError) as e:
-            drops += 1
-            code = getattr(e, "code", None)
-            wait = min(300, FEED_RECONNECT * (2 ** min(drops - 1, 5))) if (code in (429, 500, 502, 503, 504) or drops > 1) else FEED_RECONNECT
-            if drops > 1 or not isinstance(e, ConnectionResetError):  # the site drops the stream now and then; that alone isn't news
-                log(f"feed: disconnected ({e}), reconnecting in {wait}s")
-            time.sleep(wait)
+    try:
+        while True:
+            try:
+                request = urllib.request.Request(FEED_URL, headers={"User-Agent": USER_AGENT, "Accept": "text/event-stream"})
+                with urllib.request.urlopen(request, timeout=FEED_IDLE_TIMEOUT) as stream:
+                    drops = 0
+                    for raw in stream:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            events = json.loads(line[5:])
+                            events = events if isinstance(events, list) else [events]
+                        except ValueError:
+                            continue  # one garbled message: skip it, keep the connection
+                        share_feed(events, time.time(), recent)
+            except socket.timeout:
+                time.sleep(FEED_RECONNECT)
+                continue  # a quiet feed; just reconnect
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                drops += 1
+                code = getattr(e, "code", None)
+                wait = min(300, FEED_RECONNECT * (2 ** min(drops - 1, 5))) if (code in (429, 500, 502, 503, 504) or drops > 1) else FEED_RECONNECT
+                if drops > 1 or not isinstance(e, ConnectionResetError):  # the site drops the stream now and then; that alone isn't news
+                    log(f"feed: disconnected ({e}), reconnecting in {wait}s")
+                time.sleep(wait)
+    finally:
+        with _feed_lock:
+            _feed_running = False
 
 
 def view_profile(site, handle):
@@ -623,9 +665,9 @@ def view_profile(site, handle):
 def view_feed_users(site, state, until=None):
     """Views everyone the feed has shown since their last view, newest first; you and your friends are skipped.
     Stops at until (a time), so views fill the wait before the next poke without delaying it."""
-    already = store.viewed_lately()
-    skip = set(state.get("friends") or []) | {state.get("handle")}
-    todo = [h for h in store.feed_recent() if h not in skip and h not in already]  # newest first
+    already = {a.lower() for a in store.viewed_lately() if isinstance(a, str)}
+    skip = {h.lower() for h in (state.get("friends") or []) if isinstance(h, str)} | {(state.get("handle") or "").lower()}
+    todo = [h for h in store.feed_recent() if isinstance(h, str) and h.lower() not in skip and h.lower() not in already]  # newest first
     if not todo:
         return 0
 
@@ -639,8 +681,9 @@ def view_feed_users(site, state, until=None):
         if status in (200, 404):  # a 404 is a deleted account: nothing to retry
             store.mark_viewed(handle)
             viewed += status == 200
-        elif status == 429:
-            log("Rate limited while viewing profiles; the rest wait for the next run.")
+        elif status in (0, 403, 429):
+            if status == 429:
+                log("Rate limited while viewing profiles; the rest wait for the next run.")
             break
         else:
             log(f"~{handle}: profile view failed with HTTP {status}")

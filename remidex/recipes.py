@@ -58,11 +58,12 @@ CATALOG_FILE = Path(__file__).resolve().parent.parent / "catalog.json"
 class Bag:
     """Your BeetleBoy inventory, read through the game's own cards: what each item is and which tier it's in."""
 
-    def __init__(self, game, cards, smash_off=()):
+    def __init__(self, bag_game, cards, smash_off=(), _owned_hammers=None):
         # (anything not shaped like the game's own answers, say from a file cut short, is left out rather than trusted)
         self.cards = {k: c for k, c in cards.items() if isinstance(c, dict)} if isinstance(cards, dict) else {}
-        self.game, self.smash_off = game, frozenset(smash_off)
-        inventory = game.get("inventory")
+        self.game, self.smash_off = bag_game, frozenset(smash_off)
+        self._owned_hammers = frozenset(_owned_hammers) if _owned_hammers is not None else None
+        inventory = bag_game.get("inventory")
         self.items = {k: v for k, v in inventory.items() if type(v) is int and v > 0} if isinstance(inventory, dict) else {}
 
     def count(self, key):
@@ -74,10 +75,15 @@ class Bag:
         (What you really have is still this bag, for checking whether something's done.)"""
         if not locked and not smash_off:
             return self
+        owned = self._owned_hammers if self._owned_hammers is not None else frozenset(self.hammers())
         locked = set(locked or ())
         game = {**self.game, "inventory": {k: v for k, v in (self.game.get("inventory") or {}).items() if k not in locked},
                 "hammers": [h for h in self.game.get("hammers") or [] if not (isinstance(h, dict) and h.get("hammer") in locked)]}
-        return Bag(game, self.cards, smash_off)
+        return Bag(game, self.cards, smash_off, _owned_hammers=owned)
+
+    def owns_hammer(self, key):
+        """Whether you own this hammer in-game, even if switched off on the dashboard."""
+        return key in (self._owned_hammers if self._owned_hammers is not None else self.hammers())
 
     def card(self, key):
         return self.cards.get(key) or {}
@@ -164,16 +170,16 @@ def remove_recipe(label, tried=None):
             index = next((n for n, r in enumerate(book["recipes"]) if recipe_label(r) == label), None) if (book and not already) else None
             removed.setdefault("recipes", {})[label] = {"at": time.time(), "tried": tried}
             write_json(REMOVED_FILE, removed)
-        everyone = dict.fromkeys([OVERRIDES_FILE, *(home / OVERRIDES_FILE.name for home in homes())])  # (this bot's, and everyone's)
-        for path in everyone if index is not None else []:
-            with editing(path):
-                overrides = read_json(path)
-                moved = False
-                for make in [overrides.get("make"), *(overrides.get("make_queue") or [])]:
-                    if isinstance(make, dict) and type(make.get("recipe")) is int and make["recipe"] >= index:
-                        make["recipe"], moved = None if make["recipe"] == index else make["recipe"] - 1, True
-                if moved:
-                    write_json(path, overrides)
+            everyone = dict.fromkeys([OVERRIDES_FILE, *(home / OVERRIDES_FILE.name for home in homes())])  # (this bot's, and everyone's)
+            for path in everyone if index is not None else []:
+                with editing(path):
+                    overrides = read_json(path) or {}
+                    moved = False
+                    for make in [overrides.get("make"), *(overrides.get("make_queue") or [])]:
+                        if isinstance(make, dict) and type(make.get("recipe")) is int and make["recipe"] >= index:
+                            make["recipe"], moved = None if make["recipe"] == index else make["recipe"] - 1, True
+                    if moved:
+                        write_json(path, overrides)
         _REMOVED["checked"] = 0  # the book without it, straight away
 
 
@@ -644,7 +650,7 @@ class Planner:
                 self.obtain(KEY, depth + 1, path)  # the bot unlocks slot 3 as soon as it has the key
                 self.slot3 = True
             if r["mode"] == "smash" and not self.hammer:
-                if self.forge and "hammer_t1" not in self.bag.hammers() and "hammer_t1" not in self.bag.smash_off:  # (you can only own one of each)
+                if self.forge and not self.bag.owns_hammer("hammer_t1") and "hammer_t1" not in self.bag.smash_off:  # (you can only own one of each)
                     self.obtain("hammer_t1", depth + 1, path)
                 self.hammer = True
             if r["mode"] == "smash" and self.spare_sacrifices > 0:
@@ -830,8 +836,9 @@ def new_make(keys, recipe, bag, book):
 
 
 def make_count(keys, bag, book):
-    """How many of an Auto make's items you hold (a "@group" key counts every member)."""
-    return sum(sum(bag.count(m) for m in group_members(k[1:], bag, book)) if k.startswith("@") else bag.count(k) for k in keys)
+    """How many of an Auto make's items you hold (a "@group" key counts every member; discovered trophies count as 1)."""
+    cnt = lambda m: bag.count(m) or (1 if m.startswith("trophy_") and m in bag.cards else 0)  # noqa: E731
+    return sum(sum(cnt(m) for m in group_members(k[1:], bag, book)) if k.startswith("@") else cnt(k) for k in keys)
 
 
 def make_finished(bag, make, book):
@@ -856,7 +863,15 @@ def advance_queues(bag, slot3, book):
 
 def _advance_queues(bag, slot3, book):
     overrides, started = read_json(OVERRIDES_FILE), False
-    make, queue = overrides.get("make"), [m for m in overrides.get("make_queue") or [] if isinstance(m, dict) and m.get("keys")]
+    raw_make_q = overrides.get("make_queue")
+    queue = [m for m in (raw_make_q if isinstance(raw_make_q, list) else [])
+             if isinstance(m, dict) and isinstance(m.get("keys"), list) and bool(m["keys"])
+             and all(isinstance(k, str) for k in m["keys"])
+             and (m.get("recipe") is None or (type(m.get("recipe")) is int and 0 <= m["recipe"] < len(book["recipes"])))]
+    if isinstance(raw_make_q, list) and len(queue) != len(raw_make_q):
+        overrides["make_queue"] = queue
+        started = True
+    make = overrides.get("make")
     out_of_range = valid_make(make) and make.get("recipe") is not None and not 0 <= make["recipe"] < len(book["recipes"])
     if queue and (not valid_make(make) or out_of_range or make_finished(bag, make, book)):
         nxt = queue.pop(0)
@@ -865,12 +880,19 @@ def _advance_queues(bag, slot3, book):
             overrides["goal_paused"] = True  # only one plays at a time, and this one just started
         log(f"BeetleCraft: next Auto make from the queue: {make_title(nxt['keys'], bag, book)}.")
         started = True
-    goal, goals = overrides.get("goal"), [g for g in overrides.get("goal_queue") or [] if isinstance(g, dict) and g.get("quest")]
+    raw_goal_q = overrides.get("goal_queue")
+    goals = [g for g in (raw_goal_q if isinstance(raw_goal_q, list) else [])
+             if isinstance(g, dict) and isinstance(g.get("quest"), str) and g["quest"] in quests.GOALS]
+    if isinstance(raw_goal_q, list) and len(goals) != len(raw_goal_q):
+        overrides["goal_queue"] = goals
+        started = True
+    goal = overrides.get("goal")
     if goals and (not goal or not goal_needs_left(bag, slot3, {"goal": goal, "goal_again": overrides.get("goal_again") is True})):
         nxt = goals.pop(0)
-        overrides.update(goal=nxt["quest"], goal_again=nxt.get("again") is True, goal_set_at=time.time(), goal_paused=False, goal_queue=goals)
-        if valid_make(overrides.get("make")) and not make_finished(bag, overrides["make"], book):
-            overrides["make"]["paused"] = True
+        curr_make = overrides.get("make")
+        make_active = valid_make(curr_make) and not make_finished(bag, curr_make, book) and not curr_make.get("paused")
+        overrides.update(goal=nxt["quest"], goal_again=nxt.get("again") is True, goal_set_at=time.time(),
+                         goal_paused=make_active, goal_queue=goals)
         log(f"BeetleCraft: next quest from the queue: {nxt['quest']}.")
         started = True
     if started:

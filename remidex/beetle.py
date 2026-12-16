@@ -87,7 +87,7 @@ def next_beetle_check(game, retry_at, enabled):
             if (game.get("beetleHuntsUsed") or 0) >= HUNTS_PER_CYCLE:
                 wait = max(wait, (game.get("lastBeetleHuntDate") or 0) / 1000 + HUNT_RECHARGE - now)
         waits.append(wait + 5)
-    return min([BEETLE_CHECK_MAX, *waits]) if waits else BEETLE_CHECK_MAX
+    return max(60, min([BEETLE_CHECK_MAX, *waits])) if waits else BEETLE_CHECK_MAX
 
 
 def play_beetleboy(site, state, settings):
@@ -97,16 +97,18 @@ def play_beetleboy(site, state, settings):
     enabled = [a for a, on in settings["beetleboy"].items() if on]
     switched = state.get("beetle_switches") != enabled  # a switch was flipped: look now rather than at the planned time
     state["beetle_switches"] = enabled
-    if not switched and time.time() < state.get("beetle_check_at", 0):
+    if not switched and time.time() < (state.get("beetle_check_at") or 0):
         return
-    status, game = site.api("GET", "/api/beetle/user")
+    call = getattr(site, "signed_api", site.api)
+    status, game = call("GET", "/api/beetle/user")
     if status != 200 or not isinstance(game, dict):
         log(f"BeetleBoy: couldn't load the game (HTTP {status}).")
         state["beetle_check_at"] = time.time() + BEETLE_RETRY
+        write_json(STATE_FILE, state)
         return
     cards = None
     if not read_json(GAME_FILE).get("cards"):
-        cards_status, cards = site.api("GET", "/api/beetle/cards")
+        cards_status, cards = call("GET", "/api/beetle/cards")
         cards = cards if cards_status == 200 and isinstance(cards, dict) else None  # (an error answer isn't your cards)
     save_game(game, cards, outside=True)
     retry_at = state.setdefault("beetle_retry_at", {})

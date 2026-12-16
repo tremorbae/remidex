@@ -92,7 +92,8 @@ def parse_user(user, default_handle=None):
 
 def read_json(path):
     try:
-        return json.loads(path.read_text())
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError, OSError):
         return {}
 
@@ -153,13 +154,15 @@ def stamp(path):
 
 
 _SEEN = {}
+_SEEN_LOCK = threading.Lock()
 
 
 def changed(path):
     """Whether a file has changed since the last time this asked about it (the first time: no)."""
     now = stamp(path)
-    was = _SEEN.setdefault(path, now)
-    _SEEN[path] = now
+    with _SEEN_LOCK:
+        was = _SEEN.setdefault(path, now)
+        _SEEN[path] = now
     return now != was
 
 

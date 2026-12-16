@@ -251,7 +251,7 @@ def beetlecraft(site, state, settings):
     if picked:
         state.pop("craft_error", None)
         state.pop("craft_failures", None)
-    if not picked and time.time() < state.get("craft_check_at", 0):
+    if not picked and time.time() < (state.get("craft_check_at") or 0):
         return
     status, game = _get_json(site, "/api/beetle/user")
     cards_status, cards = _get_json(site, "/api/beetle/cards")
@@ -268,9 +268,15 @@ def beetlecraft(site, state, settings):
     book = recipe_book()[0]
     learn_from_log(Bag(game, cards))
     off = state.setdefault("craft_off", {})  # recipe label -> until when it's switched off
+    removed_legacy = False
     for label in [k for k, until in off.items() if isinstance(until, (int, float)) and until - time.time() > 365 * 86400 and recipe_named(k)]:
         remove_recipe(label)  # switched off for good before such recipes were removed
+        removed_legacy = True
         log(f"BeetleCraft: removed a recipe the game said doesn't exist ({label}).")
+    if removed_legacy:
+        book = recipe_book()[0]
+        settings = current_settings()
+        saved = stamp(OVERRIDES_FILE)
     now_off = time.time()
     for label in [k for k, until in off.items() if not isinstance(until, (int, float)) or until <= now_off or (until - now_off > 365 * 86400 and not recipe_named(k))]:
         del off[label]
@@ -291,7 +297,14 @@ def beetlecraft(site, state, settings):
                 break
             state.pop("craft_error", None)
             state.pop("craft_failures", None)
-            game = after or {**game, "crafting_slot3_unlocked": True}
+            if after:
+                game = after
+            else:
+                inv = dict(game.get("inventory") or {})
+                inv[KEY] = max(0, (inv.get(KEY) or 0) - 1)
+                game = {**game, "crafting_slot3_unlocked": True, "inventory": inv}
+            save_game(game, cards)
+            write_json(STATE_FILE, state)
             log("BeetleCraft: unlocked crafting slot 3 with the BeetleBoy Key.")
             crafted += 1
             continue
@@ -335,8 +348,10 @@ def beetlecraft(site, state, settings):
         else:
             reason = str(body.get("error") or message or f"HTTP {status}")
             log(f"BeetleCraft: {what} failed ({reason}); trying again later.")
+            cf_or_rate = (status in (0, 401, 403, 429) or bool(body.get("cf_challenge"))
+                          or any(w in reason.lower() for w in ("wait", "cooldown", "fast", "limit", "again", "busy", "timeout", "cloudflare")))
             purple_switched = False
-            if sacrifice == PURPLE and 400 <= status < 500 and status not in (401, 429):  # the game wouldn't take a Purple Beetle:
+            if sacrifice == PURPLE and 400 <= status < 500 and not cf_or_rate:  # the game wouldn't take a Purple Beetle:
                 off[PURPLE_OFF] = time.time() + 86400  # Green ones only for a day, so crafting doesn't stall on it
                 purple_switched = True
                 log("BeetleCraft: Purple Beetles won't be sacrificed for a day; " + ("smashes wait meanwhile (Crafting Beetles is set to Purple)."
@@ -344,8 +359,7 @@ def beetlecraft(site, state, settings):
             failures = state.get("craft_failures", 0) + 1
             state["craft_failures"] = failures
             state["craft_error"] = {"at": time.time(), "what": what, "why": reason, "status": status}
-            transient = status in (0, 401, 408, 425, 429) or status >= 500 or purple_switched or any(
-                w in reason.lower() for w in ("wait", "cooldown", "fast", "limit", "again", "busy", "timeout"))
+            transient = status >= 500 or cf_or_rate or purple_switched
             next_check = CRAFT_RETRY if transient else (CRAFT_RETRY, 60, 180, BEETLE_RETRY)[min(failures - 1, 3)]
             break
         state.pop("craft_error", None)

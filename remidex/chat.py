@@ -26,11 +26,14 @@ def sync_chat(site):
     status, body = site.signed_api("GET", f"/api/chats/{GLOBAL_CHAT}/messages?limit=30")
     if status == 200 and isinstance(body, dict):
         write_json(CHAT_FILE, {"at": time.time(), "chat": body})
+    elif status == 429:
+        _CHATTED["at"] = time.time() + 25
 
 
 def chat_waiting(path=None):
     """Whether there's a message from the dashboard to send (path: another bot's CHAT_OUT_FILE)."""
-    return bool(read_json(path or CHAT_OUT_FILE).get("queue"))
+    q = read_json(path or CHAT_OUT_FILE).get("queue")
+    return isinstance(q, list) and any(isinstance(i, dict) and isinstance(i.get("id"), str) for i in q)
 
 
 def attachments(item):
@@ -59,7 +62,7 @@ def send_one(site, item, me):
         my_id = as_dict(getattr(site, "look", None)).get("userId")
         answer = as_dict(site.chat_send(GLOBAL_CHAT, "react" if item.get("on") is not False else "unreact",
                                         {"message_id": item["message_id"], "emoji": item["emoji"]}, {"myId": my_id if type(my_id) is int else None}))
-        return {"ok": answer.get("ok") if answer.get("ok") in (True, False) else None, "error": answer.get("error")}
+        return {"ok": answer.get("ok") if type(answer.get("ok")) is bool else None, "error": answer.get("error")}
     media = []
     for f in attachments(item):
         media_id, error = site.upload(CHAT_FILES / f["name"])
@@ -72,18 +75,26 @@ def send_one(site, item, me):
     if media:
         payload["media_ids"] = media
     answer = as_dict(site.chat_send(GLOBAL_CHAT, "submit", payload, {"me": me}))
-    return {"ok": answer.get("ok") if answer.get("ok") in (True, False) else None, "error": answer.get("error")}
+    return {"ok": answer.get("ok") if type(answer.get("ok")) is bool else None, "error": answer.get("error")}
 
 
 def send_chat(site, state):
     """Sends what was written on the dashboard, oldest first. How each went is noted for the dashboard. Each is sent once:
     one RemiliaNET didn't confirm is reported, never sent again (it may have gone through)."""
-    for item in read_json(CHAT_OUT_FILE).get("queue") or []:
-        if not (isinstance(item, dict) and isinstance(item.get("id"), str)):
-            continue
+    raw_queue = read_json(CHAT_OUT_FILE).get("queue")
+    queue = raw_queue if isinstance(raw_queue, list) else []
+    valid_items = [item for item in queue if isinstance(item, dict) and isinstance(item.get("id"), str)]
+    if len(valid_items) != len(queue) or not isinstance(raw_queue, list):
+        with editing(CHAT_OUT_FILE):
+            out = read_json(CHAT_OUT_FILE)
+            cur = out.get("queue") if isinstance(out.get("queue"), list) else []
+            out["queue"] = [q for q in cur if isinstance(q, dict) and isinstance(q.get("id"), str)]
+            write_json(CHAT_OUT_FILE, out)
+    for item in valid_items:
         with editing(CHAT_OUT_FILE):  # taken off the queue before sending: a crash mid-send can't send it twice
             out = read_json(CHAT_OUT_FILE)
-            out["queue"] = [q for q in out.get("queue") or [] if as_dict(q).get("id") != item["id"]]
+            cur = out.get("queue") if isinstance(out.get("queue"), list) else []
+            out["queue"] = [q for q in cur if isinstance(q, dict) and isinstance(q.get("id"), str) and q.get("id") != item["id"]]
             write_json(CHAT_OUT_FILE, out)
         note_result(item["id"], {"ok": None, "sending": True, "error": None})
         result = send_one(site, item, state.get("handle"))
@@ -92,5 +103,5 @@ def send_chat(site, state):
             (CHAT_FILES / f["name"]).unlink(missing_ok=True)
         if result["ok"] is not True:
             what = "reaction" if item.get("kind") == "react" else "message"
-            log(f"Chat: your {what} {'may not have been sent' if result['ok'] is None else 'was not sent'} ({result['error']}).")
+            log(f"Chat: your {what} {'may not have been sent' if result['ok'] is None else 'was not sent'} ({result.get('error') or 'unknown error'}).")
         _CHATTED["at"] = 0  # show it in the chat straight away

@@ -454,8 +454,10 @@ try:
     support.patch(COOKIES_FILE=relay_home / "cookies.json")
     try:
         os.environ["REMIDEX_RELAY_URL"] = "http://127.0.0.1:9"
+        pb.write_json(dash_state, {})
+        ok(browser.signed_out(), "browser.signed_out() returns True in relay mode when neither cookies.json nor handle exists")
         pb.write_json(dash_state, {"handle": "rel_user"})
-        ok(not browser.signed_out(), "browser.signed_out() returns False in relay mode without local cookies.json")
+        ok(not browser.signed_out(), "browser.signed_out() returns False in relay mode with bound handle and no cookies.json")
         pb.write_json(dash_state, {"handle": "rel_user", "needs_login": True})
         ok(browser.signed_out(), "browser.signed_out() returns True in relay mode when needs_login is set")
 
@@ -470,6 +472,8 @@ try:
         st_r, body_r = r_site.api("GET", "/api/beetle/state")
         ok(st_r == 200 and body_r == {"via": "relay"} and routed == [("rel_user", "GET", f"{pb.SITE}/api/beetle/state")],
            f"Site.api routes RemiliaNET requests via remidex.relay when active ({routed}, {body_r})")
+        d_site = browser.Site(cookies_file=relay_home / "cookies.json", direct=True)
+        ok(not d_site._use_relay("/api/beetle/state"), "Site(direct=True) bypasses Browser Relay for OIDC verification")
     finally:
         relay.request = orig_r_req
         support.patch(COOKIES_FILE=orig_cookies)

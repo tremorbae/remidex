@@ -19,6 +19,7 @@ from remidex.core import (
     STATE_FILE,
     _HEALTH,
     changed,
+    editing,
     log,
     read_json,
     someone_looking,
@@ -68,11 +69,12 @@ def peek_state(path=None):
 def next_tasks(state, settings):
     """When each thing the bot does is next due ({name: time}): the next poke slot, the claims and hunts check, the
     craft check, who's poked or viewed you, and friend requests to accept. A time in the past means due now."""
-    tasks = {"claims": state.get("beetle_check_at", 0), "craft": state.get("craft_check_at", 0), "news": state.get("views_check_at", 0)}
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0  # noqa: E731
+    tasks = {"claims": num(state.get("beetle_check_at")), "craft": num(state.get("craft_check_at")), "news": num(state.get("views_check_at"))}
     if settings["pokes"] or settings["friend_requests"]:
-        tasks["poke"] = state.get("next_slot_at", 0)
+        tasks["poke"] = num(state.get("next_slot_at"))
     if settings["friend_requests"]:
-        tasks["friends"] = state.get("accept_check_at", 0)
+        tasks["friends"] = num(state.get("accept_check_at"))
     return tasks
 
 
@@ -158,14 +160,17 @@ def schedule_next(state, settings, poked_at, last=False):
         log(f"{state['failures_in_a_row']} failed pokes in a row; no more until the next round.")
         last = True
     if not settings.get("layer3"):
-        if poked_at is not None:
+        if poked_at is not None and not last:
             state["next_slot_at"] = poked_at + random.uniform(*settings["gap"])
             write_json(STATE_FILE, state)
             return False
         now = time.time()
-        next_times = [t for t in state.get("next_poke_at", {}).values() if t > now]
-        earliest = min(next_times) if next_times else now + 60
-        state["next_slot_at"] = max(now + 15, min(earliest, now + 300))
+        next_times = [t for t in (state.get("next_poke_at") or {}).values() if isinstance(t, (int, float)) and not isinstance(t, bool) and t > now]
+        if last and state.get("failures_in_a_row", 0) >= STOP_AFTER_FAILURES:
+            state["next_slot_at"] = now + max(180, (min(next_times) - now) if next_times else 300)
+        else:
+            earliest = min(next_times) if next_times else now + 60
+            state["next_slot_at"] = max(now + 15, min(earliest, now + 300))
         write_json(STATE_FILE, state)
         return True
     last = last or poked_at is None
@@ -211,7 +216,9 @@ def chrome_session(state, settings):
             apply_profile_edit(site, state)
         if claims_waiting():
             claim_now(site, state)
-        if not settings.get("layer3") and state.get("next_slot_at", 0) > time.time() + 300:
+        if chat_waiting():
+            send_chat(site, state)
+        if not settings.get("layer3") and (state.get("next_slot_at") or 0) > time.time() + 300:
             state["next_slot_at"] = time.time()
             state.pop("rest_until", None)
             write_json(STATE_FILE, state)
@@ -236,7 +243,8 @@ def chrome_session(state, settings):
                 is_last = (poked >= batch_limit) if batch_limit else (poked_at is None)
                 if schedule_next(state, settings, poked_at, last=is_last):
                     poked = 0  # (the round kept going for the dashboard: the next batch starts afresh)
-                site.save_cookies()
+                if not relay.active():
+                    site.save_cookies()
                 continue
             if (first or edited or any(t <= now for k, t in tasks.items() if k != "poke")) and now - last_react >= TICK:
                 first, last_react = False, now
@@ -262,9 +270,9 @@ def chrome_session(state, settings):
 def chrome_due_in(state, settings):
     """Seconds until the next round: when the first thing is due, but not before the rest after the last round is over."""
     due = min(next_tasks(state, settings).values())
-    if settings.get("layer3") or state.get("rounds_failed", 0) > 0:
-        return max(due, state.get("rest_until", 0)) - time.time()
-    return due - time.time()
+    rest = state.get("rest_until")
+    rest = rest if isinstance(rest, (int, float)) and not isinstance(rest, bool) else 0
+    return max(due, rest) - time.time()
 
 
 def hiccup(e):
@@ -288,18 +296,22 @@ def round_wanted(home):
     if state.get("needs_login") or (not relay.active() and not where(COOKIES_FILE).exists()):
         return False
     if relay.active():
-        comp = relay.status(home.name)
-        if comp is not None and (not comp.get("connected") or comp.get("cf_blocked")):
+        comp_handle = state.get("handle") or home.name
+        comp = relay.status(comp_handle)
+        if comp is None or not comp.get("connected") or comp.get("cf_blocked"):
             return False
     settings = load_settings(where(OVERRIDES_FILE))
     if not settings.get("always_on") and where(LOOKING_FILE).exists() and not someone_looking(where(LOOKING_FILE)):
         return False  # app closed completely in browser: no rounds
     if changed(where(FEED_US_FILE)):  # something happened to you on RemiliaNET: look at it in the next round
-        state = read_json(where(STATE_FILE))
-        news_about_you(state)
-        write_json(where(STATE_FILE), state)
+        with editing(where(STATE_FILE)):
+            state = read_json(where(STATE_FILE))
+            news_about_you(state)
+            write_json(where(STATE_FILE), state)
     latest = peek_state(where(STATE_FILE))
-    in_error_rest = latest.get("rounds_failed", 0) > 0 and time.time() < latest.get("rest_until", 0)
+    rest_until = latest.get("rest_until")
+    rest_until = rest_until if isinstance(rest_until, (int, float)) and not isinstance(rest_until, bool) else 0
+    in_error_rest = latest.get("rounds_failed", 0) > 0 and time.time() < rest_until
     woken = [profile_edit_waiting(where(PROFILE_EDIT_FILE)), chat_waiting(where(CHAT_OUT_FILE)),
              changed(where(OVERRIDES_FILE)), claims_waiting(where(CLAIM_FILE))]  # (all asked, so none is missed)
     if in_error_rest:

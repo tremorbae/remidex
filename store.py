@@ -11,8 +11,11 @@ It keeps what grows or changes quickly, which used to live in big JSON files tha
 The bot and the dashboard both use it (SQLite handles that). The log is read into it once, in order, remembering how far
 it got, so a log line is never counted twice; the first time, that fills in the days since the bot started.
 """
+import fcntl
+import os
 import re
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -44,26 +47,36 @@ LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (.*)$")  # a log line
 STREAK = re.compile(r"^Daily cheese: \+\d+, streak (\d+)")
 SMASH_FAILED = re.compile(r"^BeetleCraft: Smash failed: (a|\d+) Green Beetles? lost")  # (yours on RemiliaNET: how many failed is all it shows)
 _ready = set()
+_ready_lock = threading.Lock()
+_trim_lock = threading.Lock()
 
 
 def connect(path=None):
     """A connection to the database (DB_FILE, or path), made (with its tables) if it isn't there yet."""
-    path = path or DB_FILE
+    path = Path(path or DB_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)  # (before connecting: a folder that isn't there yet can't hold it)
+    with _ready_lock:
+        need_init = str(path) not in _ready or not path.exists()
     db = sqlite3.connect(str(path), timeout=15, isolation_level=None)
-    if str(path) not in _ready:
+    try:
         for attempt in range(8):  # the bot and the feed watcher can start it at the same moment: the loser waits a little
             try:
-                db.execute("PRAGMA journal_mode=WAL")  # the bot and the dashboard can use it at the same time
-                db.executescript(SCHEMA)
+                if need_init:
+                    db.execute("PRAGMA journal_mode=WAL")  # the bot and the dashboard can use it at the same time
+                    db.executescript(SCHEMA)
+                db.execute("PRAGMA synchronous=NORMAL")
                 break
             except sqlite3.OperationalError:
                 if attempt == 7:
                     raise
                 time.sleep(0.4)
-        _ready.add(str(path))
-    db.execute("PRAGMA synchronous=NORMAL")
-    return db
+        if need_init:
+            with _ready_lock:
+                _ready.add(str(path))
+        return db
+    except Exception:
+        db.close()
+        raise
 
 
 def get_meta(db, key, default=None):
@@ -172,38 +185,71 @@ def trim_log(path, most=LOG_MOST, keep=LOG_KEEP):
     along with it, so nothing is counted twice or missed. The bot and the feed watcher add to the log as they go (it's open
     for appending), so a line they add meanwhile is kept too. Returns whether it trimmed."""
     path = Path(path)
+    if most <= 0 or keep < 0:
+        return False
     try:
         if path.stat().st_size <= most:
             return False
     except OSError:
         return False
-    db = connect()
-    try:
-        db.execute("BEGIN IMMEDIATE")
-        offset = int(get_meta(db, "log_offset", 0))
-        with open(path, "r+b") as f:
-            data = f.read()
-            cut = data.find(b"\n", max(0, len(data) - keep)) + 1
-            if cut <= 0 or cut > offset:  # (nothing to cut that's been read in)
-                db.execute("ROLLBACK")
-                return False
-            path.with_name(path.name + ".old").write_bytes(data[:cut])
-            f.seek(0)
-            f.write(data[cut:])
-            f.seek(len(data))
-            added = f.read()  # (written while it was busy: after the old end, which is still there)
-            f.seek(len(data) - cut)
-            f.write(added)
-            f.truncate()
-        set_meta(db, "log_offset", offset - cut)
-        db.execute("COMMIT")
-        return True
-    except Exception:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
-        raise
-    finally:
-        db.close()
+    with _trim_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(path.name + ".trim.lock"), "a+b") as trim_lock:
+            fcntl.flock(trim_lock, fcntl.LOCK_EX)
+            db = connect()
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                offset = int(get_meta(db, "log_offset", 0))
+                with open(path, "r+b") as f:
+                    data = f.read()
+                    if len(data) <= most:
+                        db.execute("ROLLBACK")
+                        return False
+                    start = max(0, len(data) - keep)
+                    nl = data.find(b"\n", start)
+                    if nl == -1:
+                        prev = data.rfind(b"\n", 0, start)
+                        cut = (prev + 1) if prev != -1 else 0
+                    else:
+                        cut = nl + 1
+                    if cut <= 0 or cut > offset:  # (nothing to cut that's been read in)
+                        db.execute("ROLLBACK")
+                        return False
+                    old_file = path.with_name(path.name + ".old")
+                    old_tmp = path.with_name(f"{path.name}.old.{os.getpid()}.tmp")
+                    try:
+                        old_tmp.write_bytes(data[:cut])
+                        os.replace(old_tmp, old_file)
+                    except Exception:
+                        old_tmp.unlink(missing_ok=True)
+                        raise
+                    end = len(data)
+                    tail = data[cut:]
+                    f.seek(0)
+                    f.write(tail)
+                    write_pos = len(tail)
+                    while True:
+                        size_now = os.fstat(f.fileno()).st_size
+                        if size_now <= end:
+                            break
+                        f.seek(end)
+                        added = f.read(size_now - end)
+                        if not added:
+                            break
+                        f.seek(write_pos)
+                        f.write(added)
+                        write_pos += len(added)
+                        end += len(added)
+                    f.truncate(write_pos)
+                set_meta(db, "log_offset", offset - cut)
+                db.execute("COMMIT")
+                return True
+            except Exception:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+            finally:
+                db.close()
 
 
 def streak():
@@ -216,7 +262,10 @@ def streak():
             db.close()
     except sqlite3.Error:
         return None
-    return int(value) if value else None
+    try:
+        return int(value) if value is not None and str(value) != "" else None
+    except (TypeError, ValueError):
+        return None
 
 
 def totals():
@@ -239,14 +288,25 @@ def record_views(notes, column="viewed_you"):
     try:
         db.execute("BEGIN IMMEDIATE")
         today = time.strftime("%Y-%m-%d")
+        active_ids = []
         for note_id, count, at in notes:
+            if not isinstance(note_id, (str, int)) or isinstance(note_id, bool) or not isinstance(count, int) or isinstance(count, bool):
+                continue
+            active_ids.append((str(note_id),))
             row = db.execute("SELECT count FROM views_seen WHERE id = ?", (note_id,)).fetchone()
             if count > (row[0] if row else 0):
                 day = today if row else time.strftime("%Y-%m-%d", time.localtime(at or time.time()))
                 db.execute("INSERT OR IGNORE INTO daily(day) VALUES (?)", (day,))
                 db.execute(f"UPDATE daily SET {column} = {column} + ? WHERE day = ?", (count - (row[0] if row else 0), day))
-                db.execute("INSERT INTO views_seen(id, count) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET count = excluded.count", (note_id, count))
-        db.execute("DELETE FROM views_seen WHERE rowid IN (SELECT rowid FROM views_seen ORDER BY rowid DESC LIMIT -1 OFFSET 2000)")
+                db.execute("INSERT OR REPLACE INTO views_seen(id, count) VALUES (?, ?)", (note_id, count))
+        if active_ids:
+            db.execute("CREATE TEMP TABLE IF NOT EXISTS _active_views(id TEXT PRIMARY KEY)")
+            db.execute("DELETE FROM _active_views")
+            db.executemany("INSERT OR IGNORE INTO _active_views(id) VALUES (?)", active_ids)
+            db.execute(
+                "DELETE FROM views_seen WHERE id NOT IN (SELECT id FROM _active_views) "
+                "AND rowid IN (SELECT rowid FROM views_seen ORDER BY rowid DESC LIMIT -1 OFFSET 2000)"
+            )
         db.execute("COMMIT")
     except sqlite3.Error:
         if db.in_transaction:

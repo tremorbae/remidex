@@ -3,7 +3,7 @@
   "name": "RemiDex Companion",
   "version": "1.0.0",
   "description": "Connects your signed-in RemiliaNET browser session directly to RemiDex (remidex.xyz).",
-  "permissions": ["storage", "tabs", "alarms"],
+  "permissions": ["storage", "tabs", "alarms", "cookies", "scripting"],
   "host_permissions": [
     "https://www.remilia.net/*",
     "https://pfp.remilia.net/*",

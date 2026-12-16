@@ -1097,18 +1097,20 @@ function render(full = true) {
   if (data.needs_login) { location.replace("/sign-in"); return; }  // signed out: the sign-in page (back here once signed in)
   const running = data.jobs.bot;
   const comp = data.companion && data.companion.companion_mode ? data.companion : null;
-  const dotState = data.needs_login ? "bad" : (comp && (comp.cf_blocked || !comp.connected)) ? "warn" : running ? "ok" : "warn";
-  $("dot").className = "status " + dotState;
-  $("dot").title = comp && comp.cf_blocked
-    ? "Cloudflare check needed in Chrome — open www.remilia.net"
-    : comp && !comp.connected
-      ? "RemiDex Chrome Extension offline"
-      : botTip();
-  const suffix = data.needs_login ? " · signed out"
-    : comp && comp.cf_blocked ? " · cf check"
-    : comp && !comp.connected ? " · ext offline"
-    : running ? "" : " · stopped";
-  $("handle").replaceChildren(...(data.handle ? [...tildeName(data.handle), suffix] : ["–"]));
+  if (!dashOffline) {
+    const dotState = data.needs_login ? "bad" : (comp && (comp.cf_blocked || !comp.connected)) ? "warn" : running ? "ok" : "warn";
+    $("dot").className = "status " + dotState;
+    $("dot").title = comp && comp.cf_blocked
+      ? "Cloudflare check needed in Chrome — open www.remilia.net"
+      : comp && !comp.connected
+        ? "RemiDex Chrome Extension offline"
+        : botTip();
+    const suffix = data.needs_login ? " · signed out"
+      : comp && comp.cf_blocked ? " · cf check"
+      : comp && !comp.connected ? " · ext offline"
+      : running ? "" : " · stopped";
+    $("handle").replaceChildren(...(data.handle ? [...tildeName(data.handle), suffix] : ["–"]));
+  }
   const banner = $("banner");
   if (comp && comp.cf_blocked) {
     banner.style.display = "block";
@@ -1124,7 +1126,7 @@ function render(full = true) {
       el("a", {href: "/companion.zip", textContent: "Download Chrome Extension (.zip)", style: "color:inherit;text-decoration:underline;font-weight:bold"}),
       ", then load unpacked in Chrome and open www.remilia.net."
     );
-  } else if (comp && !comp.tab_open && !running) {
+  } else if (comp && !comp.tab_open) {
     banner.style.display = "block";
     banner.replaceChildren(
       "RemiDex Chrome Extension is connected, but no ",
@@ -1135,6 +1137,7 @@ function render(full = true) {
     banner.style.display = running ? "none" : "block";
     banner.textContent = "RemiDex's server is starting up. Your bot carries on in a minute.";
   }
+  if ($("pdrop").classList.contains("open")) renderProfile();
 
   $("foot").textContent = data.handle ? `@${data.handle}` : "";
   const p = data.pokes, st = data.settings;
@@ -1578,7 +1581,7 @@ function renderNotif() {
       return row;
     }) : [el("div", {className: "nothing", textContent: notesCleared ? "All cleared." : "No crafts yet."})]));
 }
-let me = null, meSig = "", meSearch = null, meSeq = 0;  // your profile, live from RemiliaNET (see /api/me)
+let me = null, meSig = "", meSearch = null, meSeq = 0, pwOpen = false, compFeedback = null, dashOffline = false;  // your profile, live from RemiliaNET (see /api/me)
 async function loadMe(fresh = false) {
   const seq = ++meSeq;
   try {
@@ -1594,8 +1597,8 @@ async function loadMe(fresh = false) {
   renderProfile();
 }
 function renderProfile() {  // your picture and bio, centered, then your top 5 friends as RemiliaNET shows them
-  if (!$("pdrop").classList.contains("open") || !me || editing) return;  // not while you're editing it
-  const sig = JSON.stringify([me, editNote]);
+  if (!$("pdrop").classList.contains("open") || !me || editing || pwOpen) return;  // not while editing profile or password
+  const sig = JSON.stringify([me, editNote, compFeedback, data?.companion || null]);
   if (sig === meSig) return;
   meSig = sig;
   const p = me, top = p.top || [], url = h => `https://www.remilia.net/~${h}`;
@@ -1652,50 +1655,78 @@ function profileButtons(p) {  // Edit profile, Backup/Restore, and Sign out: alw
   restore.onclick = () => pick.click();
   const compExtras = [];
   if (data && data.companion && data.companion.companion_mode) {
-    const pwMsg = el("div", {className: "pd-msg", style: "display:none"});
+    const pwMsg = el("div", {
+      className: compFeedback ? `pd-msg ${compFeedback[0]}` : "pd-msg",
+      textContent: compFeedback ? compFeedback[1] : "",
+      style: compFeedback ? "" : "display:none",
+    });
     const pwInp = el("input", {type: "password", placeholder: "New password (min 8 chars)", autocomplete: "new-password", style: "flex:1;min-width:140px;padding:6px 8px;border:1px solid var(--line,#888);border-radius:4px;font:inherit"});
     const pwSave = el("button", {type: "button", className: "makebtn", textContent: "SAVE"});
     const pwCancel = el("button", {type: "button", className: "makebtn plain", textContent: "CANCEL"});
     const pwBox = el("div", {style: "display:none;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px"}, pwInp, pwSave, pwCancel);
+    const showCompMsg = (kind, text) => {
+      compFeedback = [kind, text];
+      pwMsg.style.display = "";
+      pwMsg.className = `pd-msg ${kind}`;
+      pwMsg.textContent = text;
+    };
     const pwBtn = el("button", {type: "button", className: "makebtn plain", textContent: "🔑 SET PASSWORD", title: "Set or change your RemiDex dashboard password"});
     pwBtn.onclick = () => {
-      const open = pwBox.style.display === "none";
-      pwBox.style.display = open ? "flex" : "none";
-      pwMsg.style.display = "none";
-      if (open) pwInp.focus();
+      pwOpen = !pwOpen;
+      pwBox.style.display = pwOpen ? "flex" : "none";
+      if (pwOpen) {
+        compFeedback = null;
+        pwMsg.style.display = "none";
+        pwInp.focus();
+      }
     };
-    pwCancel.onclick = () => { pwBox.style.display = "none"; pwInp.value = ""; };
+    pwCancel.onclick = () => { pwOpen = false; pwBox.style.display = "none"; pwInp.value = ""; };
     pwInp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); pwSave.click(); } };
     pwSave.onclick = async () => {
       const val = pwInp.value;
-      if (val.length < 8) { pwMsg.style.display = ""; pwMsg.className = "pd-msg bad"; pwMsg.textContent = "Password must be at least 8 characters."; pwInp.focus(); return; }
-      pwSave.disabled = true; pwMsg.style.display = ""; pwMsg.className = "pd-msg wait"; pwMsg.textContent = "Saving password…";
+      if (val.length < 8) { showCompMsg("bad", "Password must be at least 8 characters."); pwInp.focus(); return; }
+      pwSave.disabled = true; showCompMsg("wait", "Saving password…");
       try {
         const res = await fetch("/api/companion/password", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({password: val})});
         const body = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-        pwBox.style.display = "none"; pwInp.value = "";
-        pwMsg.className = "pd-msg ok"; pwMsg.textContent = "✓ RemiDex password updated.";
+        pwOpen = false; pwBox.style.display = "none"; pwInp.value = "";
+        showCompMsg("ok", "✓ RemiDex password updated.");
       } catch (err) {
-        pwMsg.className = "pd-msg bad"; pwMsg.textContent = err.message || "Could not update password.";
+        showCompMsg("bad", err.message || "Could not update password.");
       } finally { pwSave.disabled = false; }
     };
     const extBtn = el("button", {type: "button", className: "makebtn plain", textContent: "🧩 EXTENSION (.ZIP)", title: "Download the RemiDex Chrome Extension (.zip)"});
     extBtn.onclick = () => { location.href = "/companion.zip"; };
     const repairBtn = el("button", {type: "button", className: "makebtn plain", textContent: "↻ RE-PAIR TOKEN", title: "Rotate your Companion token and sync with the Chrome Extension"});
     repairBtn.onclick = async () => {
-      repairBtn.disabled = true; pwMsg.style.display = ""; pwMsg.className = "pd-msg wait"; pwMsg.textContent = "Rotating Companion token…";
+      repairBtn.disabled = true; showCompMsg("wait", "Rotating Companion token…");
       try {
         const res = await fetch("/api/companion/token", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
         const body = await res.json().catch(() => ({}));
         if (!res.ok || !body.token) throw new Error(body.error || `HTTP ${res.status}`);
-        window.postMessage({type: "REMIDEX_REQUEST_SYNC"}, location.origin);
         let copied = false;
         try { if (navigator.clipboard) { await navigator.clipboard.writeText(body.token); copied = true; } } catch {}
-        pwMsg.className = "pd-msg ok";
-        pwMsg.textContent = `✓ New token ready & synced${copied ? " (copied to clipboard)" : ""}: ${body.token.slice(0, 8)}…`;
+        const acked = await new Promise(resolve => {
+          const timer = setTimeout(() => { removeEventListener("message", onAck); resolve(false); }, 1500);
+          function onAck(ev) {
+            if (ev.origin === location.origin && ev.data && ev.data.type === "REMIDEX_EXTENSION_PRESENT" && ev.data.paired) {
+              clearTimeout(timer);
+              removeEventListener("message", onAck);
+              resolve(true);
+            }
+          }
+          addEventListener("message", onAck);
+          window.postMessage({type: "REMIDEX_REQUEST_SYNC"}, location.origin);
+        });
+        const suffix = copied ? " (copied to clipboard)" : "";
+        if (acked) {
+          showCompMsg("ok", `✓ New token ready & synced with extension${suffix}: ${body.token.slice(0, 8)}…`);
+        } else {
+          showCompMsg("wait", `Token rotated${suffix} (${body.token.slice(0, 8)}…) — open or refresh your RemiDex Chrome Extension if it appears offline.`);
+        }
       } catch (err) {
-        pwMsg.className = "pd-msg bad"; pwMsg.textContent = err.message || "Could not rotate token.";
+        showCompMsg("bad", err.message || "Could not rotate token.");
       } finally { repairBtn.disabled = false; }
     };
     const c = data.companion;
@@ -1780,7 +1811,7 @@ let meTimer = null;
 function toggleProfile(open = !$("pdrop").classList.contains("open")) {
   $("pdrop").classList.toggle("open", open); $("me").classList.toggle("open", open);
   clearInterval(meTimer);
-  if (!open) { editing = false; meSearch = null; if (!editAsked) editNote = null; }
+  if (!open) { editing = false; pwOpen = false; compFeedback = null; meSearch = null; if (!editAsked) editNote = null; }
   if (open) { toggleNotes(false); toggleThemes(false); meSig = ""; renderProfile(); loadMe(!(me?.friends?.length)); meTimer = setInterval(loadMe, 20000); }  // live while it's open
 }
 $("me").addEventListener("click", e => { e.stopPropagation(); toggleProfile(); });
@@ -2079,7 +2110,7 @@ function recPane(g) {
   return out;
 }
 function renderLcd() {
-  if (lcdHold) return;
+  if (lcdHold || !data?.game) return;
   const g = data.game, q = (data.quests || []).find(x => x.id === data.goal?.id);
   const sig = JSON.stringify([lcdTab, data.settings.steps, g.next_craft, g.wait, g.craftable, g.recommended, data.goal, data.make, q, data.make_queue, data.goal_queue, data.console, data.recipe_check,
     Math.floor(Date.now() / 60000), !!book, Object.keys(nameKeys).length]);
@@ -3301,6 +3332,7 @@ $("tabs").append(...TABS.map(([k, , en]) => {
   return t;
 }));
 
+let live = false, lastRefresh = 0, refreshTimer = null, activeStream = null, streamRetryTimer = null, streamBackoffMs = 3000;
 let refreshSeq = 0;
 async function refresh() {
   const seq = ++refreshSeq;
@@ -3314,15 +3346,16 @@ async function refresh() {
       const answer2 = await r2.json();
       if (!answer2 || typeof answer2 !== "object") throw new Error("HTTP 200");
       if (seq !== refreshSeq) return;
-      data = answer2; fetchedAt = Date.now() / 1000;
+      data = answer2; fetchedAt = Date.now() / 1000; dashOffline = false; lastRefresh = Date.now();
     } else {
       const answer = r.ok ? await r.json() : null;  // (anything else, like the host's error page while RemiDex restarts, is no answer)
       if (!answer || typeof answer !== "object") throw new Error(`HTTP ${r.status}`);
       if (seq !== refreshSeq) return;
-      data = answer; fetchedAt = Date.now() / 1000;
+      data = answer; fetchedAt = Date.now() / 1000; dashOffline = false; lastRefresh = Date.now();
     }
   } catch (e) {
     if (seq !== refreshSeq) return;
+    dashOffline = true;
     $("dot").className = "status bad"; $("handle").textContent = "dashboard offline";
     return;
   }
@@ -3333,7 +3366,6 @@ async function refresh() {
 refresh(); setInterval(() => { try { render(false); } catch {} }, 1000);
 // Live: the server says "changed" the moment anything shown here changes, and the page updates straight away. The timer is
 // only a safety net (and what keeps it going if the live connection drops).
-let live = false, lastRefresh = 0, refreshTimer = null, activeStream = null;
 function refreshSoon() {  // at most about once a second, however many changes come at once
   if (refreshTimer) return;
   refreshTimer = setTimeout(() => { refreshTimer = null; lastRefresh = Date.now(); refresh(); }, Math.max(150, 1500 - (Date.now() - lastRefresh)));
@@ -3341,10 +3373,12 @@ function refreshSoon() {  // at most about once a second, however many changes c
 let lostAt = 0;  // when the live connection went (0: it's there)
 function listen() {
   if (activeStream && activeStream.readyState !== EventSource.CLOSED) return;
+  if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
   const stream = activeStream = new EventSource("/api/stream");
   stream.onmessage = () => { live = true; refreshSoon(); };
   stream.onopen = () => {
     live = true;
+    streamBackoffMs = 3000;
     if (lostAt && Date.now() - lostAt > 8000) { refresh(); loadMe(); loadTrophies(); }
     lostAt = 0;
   };
@@ -3354,7 +3388,11 @@ function listen() {
     if (stream.readyState === EventSource.CLOSED) {
       try { stream.close(); } catch (e) {}
       if (activeStream === stream) activeStream = null;
-      setTimeout(listen, 5000);  // (refused outright, as while it restarts: the browser won't ask again by itself)
+      if (!streamRetryTimer) {
+        const delay = streamBackoffMs;
+        streamBackoffMs = Math.min(streamBackoffMs * 2, 30000);
+        streamRetryTimer = setTimeout(() => { streamRetryTimer = null; listen(); }, delay);  // (refused outright, as while it restarts: the browser won't ask again by itself)
+      }
     }
   };
 }
@@ -3548,7 +3586,9 @@ async function addInvite() {
     const data = await res.json();
     if (res.ok) {
       inp.value = "";
-      const existing = (adminData.invites || []).some(h => (typeof h === "string" ? h : h.handle) === handle);
+      if (!adminData) adminData = {invites: [], admins: []};
+      if (!Array.isArray(adminData.invites)) adminData.invites = [];
+      const existing = adminData.invites.some(h => (typeof h === "string" ? h : h.handle) === handle);
       if (!existing) {
         adminData.invites.push({handle, code: null, redeemed: false});
         adminData.invites.sort((a, b) => (typeof a === "string" ? a : a.handle).localeCompare(typeof b === "string" ? b : b.handle));

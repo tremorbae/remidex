@@ -815,8 +815,10 @@ try:
     st_z, _, zip_bytes = ask("/companion.zip")
     zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
     expected_zip = {f"remidex-companion/{name}" for name in ("manifest.json", "background.js", "remilia.js", "remidex_bridge.js", "popup.html", "popup.js", "icons/icon128.png")}
-    ok(st_z == 200 and expected_zip <= set(zf.namelist()),
-       f"GET /companion.zip bundles the Chrome extension files ({len(zf.namelist())} entries)")
+    manifest_data = json.loads(zf.read("remidex-companion/manifest.json").decode("utf-8"))
+    ok(st_z == 200 and expected_zip <= set(zf.namelist())
+       and {"storage", "tabs", "alarms", "cookies", "scripting"} <= set(manifest_data.get("permissions") or []),
+       f"GET /companion.zip bundles the Chrome extension files and manifest permissions ({len(zf.namelist())} entries)")
 
     inv_before = json.loads(ask("/api/invited", {"code": pw_code})[2])
     ok(inv_before.get("invited") is True and inv_before.get("handle") == "pw_user" and inv_before.get("has_password") is False,
@@ -946,11 +948,290 @@ try:
     sse_conn.close()
     sse_conn = None
 
+    # Security regressions: cookie auth blocked on companion stream, rotation disconnects active SSE, dummy/hijack/overwrite blocked
+    cookie_stream_st = ask("/api/companion/stream", cookie=pw_cookie)[0]
+    ok(cookie_stream_st == 401, f"GET /api/companion/stream requires Bearer companion token, not web cookie ({cookie_stream_st})")
+
+    sse_conn2, sse_resp2 = ask_ext("/api/companion/stream", tok2, stream=True)
+    sse_conn2.settimeout if hasattr(sse_conn2, "settimeout") else None
+    hello_line = sse_resp2.readline()
+    rot_res = json.loads(ask("/api/companion/token", {}, cookie=pw_cookie)[2])
+    tok3 = rot_res.get("token", "")
+    eof_after_rotate = False
+    while True:
+        chunk = sse_resp2.readline()
+        if not chunk:
+            eof_after_rotate = True
+            break
+    try:
+        sse_conn2.close()
+    except Exception:
+        pass
+    ok(tok3 and tok3 != tok2 and b"hello" in hello_line and eof_after_rotate,
+       "rotating companion token closes previously active SSE stream")
+
+    # pfp.remilia.net 200 reply must not clear cf_blocked triggered by www.remilia.net
+    sse_conn3, sse_resp3 = ask_ext("/api/companion/stream", tok3, stream=True)
+    stop_sse3 = threading.Event()
+
+    def sse_worker3():
+        ev_n = ""
+        while not stop_sse3.is_set():
+            try:
+                lb = sse_resp3.readline()
+            except Exception:
+                break
+            if not lb:
+                break
+            ln = lb.decode("utf-8", "replace").strip()
+            if ln.startswith("event:"):
+                ev_n = ln.partition(":")[2].strip()
+            elif ln.startswith("data:") and ev_n == "call":
+                call = json.loads(ln.partition(":")[2].strip())
+                u = call.get("url", "")
+                if "pfp.remilia.net" in u:
+                    ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 200, "headers": {"content-type": "image/png"}, "body_b64": "iVBORw0KGgo="})
+                elif "/api/profile/whoami" in u:
+                    ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 403, "cf_challenge": True, "headers": {}, "text": "<title>Just a moment...</title>"})
+                else:
+                    ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 200, "headers": {}, "text": "{}"})
+                ev_n = ""
+
+    t3 = threading.Thread(target=sse_worker3, daemon=True)
+    t3.start()
+    relay.request("pw_user", "GET", "https://www.remilia.net/api/profile/whoami")
+    cf_on = web.relay_hub.status("pw_user").get("cf_blocked")
+    relay.request("pw_user", "GET", "https://pfp.remilia.net/u/avatar.png")
+    cf_still_on = web.relay_hub.status("pw_user").get("cf_blocked")
+    relay.request("pw_user", "GET", "https://www.remilia.net/api/beetle/user")
+    cf_cleared = not web.relay_hub.status("pw_user").get("cf_blocked")
+    stop_sse3.set()
+    try:
+        if sse_conn3.sock:
+            sse_conn3.sock.close()
+        sse_conn3.close()
+    except Exception:
+        pass
+    t3.join(timeout=1)
+    ok(cf_on is True and cf_still_on is True and cf_cleared is True,
+       f"pfp.remilia.net replies never clear main-site cf_blocked while www.remilia.net 200 clears it ({cf_on}, {cf_still_on}, {cf_cleared})")
+
+    # Security regressions on invite claiming & password setup
+    web.add_invite("codeless_pw")
+    web.add_invite("slot_hijack")
+    slot_code = web.generate_invite_code("slot_hijack")
+    web.add_invite("victim_pw")
+    web.generate_invite_code("victim_pw")
+    dummy_st = ask("/api/sign-in", {"mode": "password", "handle": "codeless_pw", "code": "FAKE-CODE", "password": "attacker-password"}, address="198.51.100.70")[0]
+    hijack_st = ask("/api/sign-in", {"mode": "password", "handle": "victim_pw", "code": slot_code, "password": "attacker-password"}, address="198.51.100.71")[0]
+    slot_still_unclaimed = json.loads(ask("/api/invited", {"code": slot_code}, address="198.51.100.72")[2]).get("handle") == "slot_hijack"
+    overwrite_st = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "code": pw_code, "password": "overwrite-attempt-9"}, address="198.51.100.73")[0]
+    ok(dummy_st == 403 and hijack_st == 403 and slot_still_unclaimed and overwrite_st == 403,
+       f"blocks codeless dummy-code bypass ({dummy_st}), placeholder cross-account hijack ({hijack_st}, intact={slot_still_unclaimed}), and static-code password overwrite ({overwrite_st})")
+    web.remove_invite("codeless_pw")
+    web.remove_invite("slot_hijack")
+    web.remove_invite("victim_pw")
+
+    # Rate limit on POST /api/invited
+    inv_codes = [ask("/api/invited", {"code": "WRONG"}, address="198.51.100.88")[0] for _ in range(31)]
+    ok(inv_codes[:30] == [200] * 30 and inv_codes[30] == 429, f"POST /api/invited rate-limits after 30 checks/5m ({inv_codes[-3:]})")
+
+    # Password login succeeds even alongside a stale remidex_signin cookie
     ch_pw_st = ask("/api/companion/password", {"password": "new-password-99"}, cookie=pw_cookie)[0]
     old_fail = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "secret-password-9"}, address="198.51.100.43")[0]
-    new_ok = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "new-password-99"}, address="198.51.100.44")[0]
+    new_ok = ask("/api/sign-in", {"mode": "password", "handle": "pw_user", "password": "new-password-99"}, cookie="remidex_signin=stale-token", address="198.51.100.44")[0]
     ok(ch_pw_st == 200 and old_fail == 403 and new_ok == 200,
-       f"POST /api/companion/password updates RemiDex login password ({ch_pw_st}, {old_fail}, {new_ok})")
+       f"POST /api/companion/password updates RemiDex login password even with stale pending cookie ({ch_pw_st}, {old_fail}, {new_ok})")
+
+    # Malformed Content-Length on Handler.relay rejects 400 cleanly
+    bad_conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    bad_conn.request("POST", "/api/switch", body=b"{}", headers={"Host": "remidex.test", "X-Forwarded-Proto": "https", "Origin": SITE, "Cookie": pw_cookie, "Content-Length": "bad"})
+    bad_st = bad_conn.getresponse().status
+    bad_conn.close()
+    ok(bad_st == 400, f"Handler.relay rejects malformed Content-Length cleanly with 400 ({bad_st})")
+
+    # Cold-start DB overwrite guard: sync skips overwriting Neon while restore failed
+    orig_restored, orig_att = web._db_restored, web._db_restore_attempted
+    web._db_restored, web._db_restore_attempted = False, True
+    try:
+        web.sync_shared_to_db()
+        web.sync_user_to_db(pw_home)
+    finally:
+        web._db_restored, web._db_restore_attempted = orig_restored, orig_att
+
+    # ---- Batch 3 regression checks ----
+    # 1. relay URL validation, malformed status / corrupt base64, and text fallback on empty body_b64
+    ok(not relay.is_remilia_url("//evil.example/a") and not relay.is_remilia_url("ftp://remilia.net/a")
+       and relay.is_remilia_url("/api/beetle/user"),
+       "relay.is_remilia_url blocks protocol-relative // and non-HTTP schemes")
+    orig_urlopen = relay.urllib.request.urlopen
+    orig_relay_env = os.environ.get("REMIDEX_RELAY_URL")
+    os.environ["REMIDEX_RELAY_URL"] = "http://127.0.0.1:9/relay"
+
+    class _MockRelayResp:
+        def __init__(self, payload):
+            self._data = json.dumps(payload).encode()
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    try:
+        relay.urllib.request.urlopen = lambda req, timeout=30: _MockRelayResp({"status": 200, "body_b64": "", "text": '{"ok": 1}'})
+        st_txt, _, bytes_txt, _, err_txt = relay.request("pw_user", "GET", "/api/x")
+        relay.urllib.request.urlopen = lambda req, timeout=30: _MockRelayResp({"status": "nan", "body_b64": "AAAA"})
+        st_bad, _, _, _, err_bad = relay.request("pw_user", "GET", "/api/x")
+        relay.urllib.request.urlopen = lambda req, timeout=30: _MockRelayResp({"status": 200, "body_b64": "not-valid-b64!!!"})
+        st_b64, _, _, _, err_b64 = relay.request("pw_user", "GET", "/api/x")
+    finally:
+        relay.urllib.request.urlopen = orig_urlopen
+        if orig_relay_env is None:
+            os.environ.pop("REMIDEX_RELAY_URL", None)
+        else:
+            os.environ["REMIDEX_RELAY_URL"] = orig_relay_env
+    ok(st_txt == 200 and bytes_txt == b'{"ok": 1}' and err_txt is None
+       and st_bad == 0 and err_bad == "bad_relay_payload" and err_b64 == "bad_relay_payload",
+       f"relay.request falls back to text on empty body_b64 and rejects corrupt status/base64 ({err_txt}, {err_bad}, {err_b64})")
+
+    # 2. dashboard validation (no HTTP 500 on unhashable profile fields, bad backup fields, null next_slot_at/make)
+    ok(dashboard.profile_request({"friendsDisplayed": [{"bad": 1}]}) is None, "profile_request rejects unhashable friend entry cleanly")
+    ok(not dashboard._valid_backup_overrides({"make_queue": [{"keys": ["green"], "recipe": -1}]})
+       and not dashboard._valid_backup_overrides({"beetleboy": {"catchBeetle": "yes"}}),
+       "_valid_backup_overrides validates nested dict and make_queue recipe bounds")
+    pb.write_json(pw_home / "state.json", {"handle": "pw_user", "next_slot_at": None})
+    pb.write_json(pw_home / "overrides.json", {"social": None, "make": "corrupt"})
+    ok(ask("/api/switch", {"action": "pokes", "auto": True}, cookie=pw_cookie, origin=SITE)[0] == 200
+       and ask("/api/pause", {"task": "make", "paused": True}, cookie=pw_cookie, origin=SITE)[0] == 400,
+       "dashboard endpoints handle null next_slot_at and malformed overrides without HTTP 500")
+    ok(dashboard.image_type(b"\xff\xd8\xff\xe0jpeg") == "image/jpeg"
+       and dashboard.image_type(b"<html>cf</html>") is None,
+       "image_type validates JPEG magic bytes and rejects HTML")
+
+    # 3. state_mod.cache_for_dashboard preserves pfpUrl on failure and skips missing.json on transient error
+    orig_dash_dir, orig_game_file = state_mod.DASH_DIR, state_mod.GAME_FILE
+    state_tmp = DATA / "batch3_state"
+    state_tmp.mkdir(parents=True, exist_ok=True)
+    state_mod.DASH_DIR = state_tmp / "dash"
+    state_mod.GAME_FILE = state_tmp / "game.json"
+    try:
+        (state_mod.DASH_DIR).mkdir(parents=True, exist_ok=True)
+        (state_mod.DASH_DIR / "pfp").write_bytes(b"\x89PNG\r\n\x1a\nold")
+        pb.write_json(state_mod.DASH_DIR / "look.json", {"profile_pic_url": "/imgproxy/old"})
+        pb.write_json(state_mod.GAME_FILE, {"cards": {"green": {"icon": "/icon/transient.png"}, "ladybug": {"icon": "/icon/404.png"}}})
+
+        class _StateSite:
+            look = {"profile_pic_url": "/imgproxy/new"}
+
+            def download(self, p):
+                return None
+
+            def download_checked(self, p):
+                return (None, 503) if "transient" in p else (None, 404)
+
+        state_mod.cache_for_dashboard(_StateSite())
+        saved_look = pb.read_json(state_mod.DASH_DIR / "look.json")
+        saved_missing = pb.read_json(state_mod.DASH_DIR / "missing.json")
+        ok(saved_look.get("profile_pic_url") == "/imgproxy/old"
+           and "/icon/transient.png" not in saved_missing and "/icon/404.png" in saved_missing,
+           f"cache_for_dashboard keeps old pfpUrl when download fails and skips transient 503 from missing.json ({saved_look}, {list(saved_missing)})")
+    finally:
+        state_mod.DASH_DIR = orig_dash_dir
+        state_mod.GAME_FILE = orig_game_file
+        shutil.rmtree(state_tmp, ignore_errors=True)
+
+    # 4. settings NaN / negative recipe guards + recipes Bag.owns_hammer / trophy finish / _advance_queues priority
+    ok(pb.is_number(float("nan")) is False and not pb.valid_make({"keys": ["green"], "recipe": -1, "set_at": 1.0, "start": 0}),
+       "settings rejects NaN and negative recipe indices")
+    bag_raw = pb.Bag({"inventory": {"hammer_t1": 1, "junk_cube_t1": 2}, "hammers": [{"hammer": "hammer_t1", "break_rate": 5}]}, {})
+    bag_locked = bag_raw.without({"hammer_t1"})
+    ok(bag_locked.owns_hammer("hammer_t1") and "hammer_t1" not in bag_locked.hammers(),
+       "Bag.without preserves owns_hammer so Planner knows account already owns locked Tin Hammer")
+    trophy_bag = pb.Bag({"inventory": {}}, {"trophy_mokia": {"beetle_name": "Mokia"}})
+    ok(recipes.make_finished(trophy_bag, {"keys": ["trophy_mokia"], "start": 0, "set_at": 1.0}, recipes.recipe_book()[0]),
+       "make_finished recognizes trophy completion from discovered bag.cards")
+    adv_ovr = recipes.OVERRIDES_FILE
+    orig_ovr_snapshot = pb.read_json(adv_ovr) if adv_ovr.exists() else None
+    try:
+        pb.write_json(adv_ovr, {
+            "make": {"keys": ["green"], "recipe": None, "set_at": 1.0, "start": 100, "paused": False},
+            "goal": None,
+            "goal_queue": [{"quest": "junk_cube", "again": False}],
+        })
+        adv_book = recipes.recipe_book()[0]
+        recipes.advance_queues(bag_raw, False, adv_book)
+        after_adv = pb.read_json(adv_ovr)
+        ok(after_adv["make"]["paused"] is False and after_adv.get("goal") == "junk_cube" and after_adv.get("goal_paused") is True,
+           f"_advance_queues promotes queued quest as paused while active Auto make runs ({after_adv})")
+    finally:
+        if orig_ovr_snapshot is not None:
+            pb.write_json(adv_ovr, orig_ovr_snapshot)
+        else:
+            adv_ovr.unlink(missing_ok=True)
+
+    # 5. craft.beetlecraft 403 does not disable PURPLE_OFF; social.poke 0/CF 403 does not 6h-ban friend; share_feed deduplicates id
+    from remidex import craft as _craft_mod  # noqa: E402
+    _cf_state_file, _cf_game_file = _craft_mod.STATE_FILE, state_mod.GAME_FILE
+    orig_cf_state = _cf_state_file.read_bytes() if _cf_state_file.exists() else None
+    orig_cf_game = _cf_game_file.read_bytes() if _cf_game_file.exists() else None
+    orig_craft_gap = _craft_mod.CRAFT_GAP
+    _craft_mod.CRAFT_GAP = 0
+    try:
+        class _CfCraftSite:
+            def api(self, m, p, b=None):
+                if p == "/api/beetle/user":
+                    return 200, {"inventory": {"purple": 2, "pinecone": 1, "pond": 1, "hammer_t1": 1},
+                                 "hammers": [{"hammer": "hammer_t1", "break_rate": 0, "base_break_rate": 0}],
+                                 "crafting_slot3_unlocked": True}
+                if p == "/api/beetle/cards":
+                    return 200, {"purple": {"category": 2, "rarity": 2, "beetle_name": "Purple Beetle"},
+                                 "pinecone": {"category": 6, "rarity": 4, "beetle_name": "Pinecone"},
+                                 "pond": {"category": 2, "rarity": 4, "beetle_name": "Pond Beetle"},
+                                 "hammer_t1": {"category": 4, "rarity": 2, "beetle_name": "Tin Hammer"}}
+                return 404, {}
+            def signed_api(self, m, p, b=None):
+                return 403, {"error": "Cloudflare check required", "cf_challenge": True}
+            def wait(self, s):
+                pass
+        cf_st = {"craft_off": {}, "craft_check_at": 0}
+        cf_set = {
+            **pb.load_settings(), "goal": None, "junk_cubes": False, "tin_hammer": False, "sacrifice": pb.PURPLE,
+            "make": {"keys": ["goliath"], "recipe": None, "set_at": 1.0, "start": 0, "paused": False},
+        }
+        _craft_mod.beetlecraft(_CfCraftSite(), cf_st, cf_set)
+        ok(_craft_mod.PURPLE_OFF not in cf_st.get("craft_off", {}),
+           f"beetlecraft HTTP 403 CF does not disable Purple sacrifice ({cf_st.get('craft_off')})")
+    finally:
+        _craft_mod.CRAFT_GAP = orig_craft_gap
+        if orig_cf_state is not None:
+            _cf_state_file.write_bytes(orig_cf_state)
+        else:
+            _cf_state_file.unlink(missing_ok=True)
+        if orig_cf_game is not None:
+            _cf_game_file.write_bytes(orig_cf_game)
+        else:
+            _cf_game_file.unlink(missing_ok=True)
+
+    social._PEOPLE["at"] = 0
+    seen_pokes = {}
+    class _NetFailSite:
+        def api(self, m, p, b=None):
+            return 0, {"error": "companion_offline"}
+        def wait(self, s):
+            pass
+    res_net = social.poke(_NetFailSite(), "pal_offline", seen_pokes)
+    ok(res_net == "failed" and "pal_offline" not in seen_pokes,
+       f"poke HTTP 0 does not lock friend out for FAILED_RETRY ({seen_pokes})")
+    dup_q = social.collections.deque(maxlen=10)
+    ev_dup = {"id": "dup-evt-1", "type": "poke", "from": {"handle": "alice"}, "to": {"handle": "tester"}}
+    pb.write_json(home / "feed_us.json", {"events": []})
+    social.share_feed([ev_dup, ev_dup], time.time(), dup_q)
+    ok(len(dup_q) == 1 and len(pb.read_json(home / "feed_us.json").get("events") or []) == 1,
+       "share_feed deduplicates repeat event ids before notifying")
 finally:
     web.relay_hub.stop()
     if sse_conn is not None:

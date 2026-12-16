@@ -68,7 +68,7 @@ HANDLE = re.compile(r"^[a-z0-9_]{1,40}$")  # a RemiliaNET handle, as a folder na
 # away before typing a password, and isn't let in (nor their bot run) even with an old RemiDex sign-in.
 # Invites come from REMIDEX_INVITES (static env var) and Neon (DATABASE_URL, refreshed periodically).
 DATABASE_URL = os.environ.get("DATABASE_URL")  # Neon connection string
-INVITE_REFRESH = int(os.environ.get("REMIDEX_INVITE_REFRESH") or 60)  # seconds between Neon re-fetches
+INVITE_REFRESH = max(1, int(os.environ.get("REMIDEX_INVITE_REFRESH") or 60))  # seconds between Neon re-fetches
 def _parse_handles(raw):
     return [h.strip().lstrip("~").lower() for h in (raw or "").split(",") if h.strip() and h.strip() != "*"]
 
@@ -78,6 +78,10 @@ ADMINS = set(_explicit_admins or _parse_handles(os.environ.get("REMIDEX_INVITES"
 ADMIN_CODE = (os.environ.get("REMIDEX_ADMIN_CODE") or "").strip().upper()
 
 _invites_lock = threading.Lock()
+_invites_disk_lock = threading.Lock()
+_invites_epoch = 0
+_invite_checks = {}  # address -> [timestamps]
+_invite_checks_lock = threading.Lock()
 INVITES = set()  # the invite cache (env + Neon); mutated in place
 INVITE_DETAILS = {}  # handle -> {"code": str or None, "claimed": bool}
 INVITE_CODES = {}  # code.upper() -> handle.lower()
@@ -85,7 +89,11 @@ _pending_invite_deletes = set()  # handles deleted locally while Neon was unreac
 _db = None  # Neon connection, lazy
 _db_lock = threading.RLock()
 _db_restored = False
+_db_restore_attempted = False
+_seed_pending = False
 _synced_hashes = {}  # key -> sha256 of last synced JSON payload
+_sync_lock = threading.Lock()
+_user_sync_lock = threading.Lock()
 
 
 def _reset_db():
@@ -240,42 +248,45 @@ def apply_user_snapshot(home, data):
 def sync_user_to_db(home):
     """Syncs one user's essential files and history to Neon when changed."""
     global _db
-    if not DATABASE_URL or not home.is_dir():
+    if not DATABASE_URL or not home.is_dir() or (_db_restore_attempted and not _db_restored):
         return
     handle = home.name
     if not HANDLE.fullmatch(handle):
         return
-    try:
-        raw = json.dumps(collect_user_snapshot(home), sort_keys=True)
-    except Exception:
-        return
-    digest = hashlib.sha256(raw.encode()).hexdigest()
-    if _synced_hashes.get(f"user:{handle}") == digest:
-        return
-    with _db_lock:
-        db = db_connect()
-        if not db:
-            return
+    with _user_sync_lock:
         try:
-            with db.cursor() as cur:
-                cur.execute("""INSERT INTO user_state (handle, payload, updated_at)
-                               VALUES (%s, %s, NOW())
-                               ON CONFLICT (handle) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()""",
-                            (handle, raw))
-            db.commit()
-            _synced_hashes[f"user:{handle}"] = digest
-        except Exception as e:
+            raw = json.dumps(collect_user_snapshot(home), sort_keys=True)
+        except Exception:
+            return
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        with _sync_lock:
+            if _synced_hashes.get(f"user:{handle}") == digest:
+                return
+        with _db_lock:
+            db = db_connect()
+            if not db:
+                return
             try:
-                db.rollback()
-            except Exception:
-                pass
-            _reset_db()
-            log(f"Website: couldn't sync ~{handle} to Neon ({type(e).__name__}: {e}).")
+                with db.cursor() as cur:
+                    cur.execute("""INSERT INTO user_state (handle, payload, updated_at)
+                                   VALUES (%s, %s, NOW())
+                                   ON CONFLICT (handle) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()""",
+                                (handle, raw))
+                db.commit()
+                with _sync_lock:
+                    _synced_hashes[f"user:{handle}"] = digest
+            except Exception as e:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _reset_db()
+                log(f"Website: couldn't sync ~{handle} to Neon ({type(e).__name__}: {e}).")
 
 
 def sync_shared_to_db():
     """Syncs shared recipe stats, removed recipes, and seed markers to Neon when changed."""
-    if not DATABASE_URL:
+    if not DATABASE_URL or (_db_restore_attempted and not _db_restored):
         return
     items = {}
     for key, path in (("craft_stats", recipes.CRAFT_STATS_FILE), ("removed_recipes", recipes.REMOVED_FILE), ("seeded", SEEDED_FILE)):
@@ -284,7 +295,9 @@ def sync_shared_to_db():
             if isinstance(data, dict) and data:
                 raw = json.dumps(data, sort_keys=True)
                 digest = hashlib.sha256(raw.encode()).hexdigest()
-                if _synced_hashes.get(f"shared:{key}") != digest:
+                with _sync_lock:
+                    unchanged = _synced_hashes.get(f"shared:{key}") == digest
+                if not unchanged:
                     items[key] = (raw, digest)
     if not items:
         return
@@ -300,8 +313,9 @@ def sync_shared_to_db():
                                    ON CONFLICT (key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()""",
                                 (key, raw))
             db.commit()
-            for key, (_, digest) in items.items():
-                _synced_hashes[f"shared:{key}"] = digest
+            with _sync_lock:
+                for key, (_, digest) in items.items():
+                    _synced_hashes[f"shared:{key}"] = digest
         except Exception as e:
             try:
                 db.rollback()
@@ -339,15 +353,17 @@ def restore_user_from_db(handle):
     except ValueError:
         return False
     restored = apply_user_snapshot(USERS_DIR / handle, data)
-    _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    with _sync_lock:
+        _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     return restored
 
 
 def restore_all_from_db(retries=1):
     """Restores sessions, user folders, and shared recipe state from Neon on ephemeral container startup."""
-    global _db_restored
+    global _db_restored, _db_restore_attempted
     if not DATABASE_URL:
         return
+    _db_restore_attempted = True
     db_sessions = db_users = db_shared = None
     for attempt in range(max(1, retries)):
         with _db_lock:
@@ -397,7 +413,8 @@ def restore_all_from_db(retries=1):
             continue
         if apply_user_snapshot(USERS_DIR / handle, data):
             restored_users += 1
-        _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        with _sync_lock:
+            _synced_hashes[f"user:{handle}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     shared_paths = {"craft_stats": recipes.CRAFT_STATS_FILE, "removed_recipes": recipes.REMOVED_FILE, "seeded": SEEDED_FILE}
     restored_shared = set()
@@ -412,7 +429,8 @@ def restore_all_from_db(retries=1):
         if isinstance(data, dict) and data:
             write_json(path, data)
             restored_shared.add(key)
-            _synced_hashes[f"shared:{key}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+            with _sync_lock:
+                _synced_hashes[f"shared:{key}"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     # Migration guard: if Neon had craft_stats from before seeded.json was persisted, don't re-add seed counts onto it
     if "craft_stats" in restored_shared and "seeded" not in restored_shared and not SEEDED_FILE.exists():
@@ -464,10 +482,12 @@ def _stored_password_hash(handle):
 
 def _save_password_hash(handle, pw_hash):
     """Persists pw_hash in invite cache, invites.json, user auth.json, and Neon invites."""
+    global _invites_epoch
     name = str(handle or "").strip().lstrip("~").lower()
     if not HANDLE.fullmatch(name) or not pw_hash:
         return
     with _invites_lock:
+        _invites_epoch += 1
         _pending_invite_deletes.discard(name)
         INVITES.add(name)
         cur_info = INVITE_DETAILS.setdefault(name, {"code": None, "claimed": True})
@@ -530,12 +550,13 @@ def save_invites_to_disk():
     """Persist current in-memory invites to DATA / invites.json."""
     try:
         DATA.mkdir(parents=True, exist_ok=True)
-        with _invites_lock:
-            data = {h: {"code": (INVITE_DETAILS.get(h) or {}).get("code"),
-                        "claimed": bool((INVITE_DETAILS.get(h) or {}).get("claimed")),
-                        **({"password_hash": INVITE_DETAILS[h]["password_hash"]}
-                           if (INVITE_DETAILS.get(h) or {}).get("password_hash") else {})} for h in INVITES}
-        write_json(INVITES_FILE, data)
+        with _invites_disk_lock:
+            with _invites_lock:
+                data = {h: {"code": (INVITE_DETAILS.get(h) or {}).get("code"),
+                            "claimed": bool((INVITE_DETAILS.get(h) or {}).get("claimed")),
+                            **({"password_hash": INVITE_DETAILS[h]["password_hash"]}
+                               if (INVITE_DETAILS.get(h) or {}).get("password_hash") else {})} for h in INVITES}
+            write_json(INVITES_FILE, data)
     except Exception as e:
         log(f"Website: couldn't save invites to disk ({type(e).__name__}: {e}).")
 
@@ -597,60 +618,71 @@ def _flush_pending_invite_deletes():
 def refresh_invites():
     """Re-sync the invite cache from Neon, disk, and env (called on startup and periodically)."""
     _flush_pending_invite_deletes()
-    db_inv = load_invites_from_db()
-    disk_inv = load_invites_from_disk()
-    new_admin_codes = {}
-    with _invites_lock:
-        env_set = env_invites()
-        combined = dict(disk_inv)
-        if db_inv is not None:
-            for h, info in db_inv.items():
-                if h in _pending_invite_deletes:
+    for _ in range(2):
+        with _invites_lock:
+            start_epoch = _invites_epoch
+        db_inv = load_invites_from_db()
+        disk_inv = load_invites_from_disk()
+        new_admin_codes = {}
+        with _invites_lock:
+            if _invites_epoch != start_epoch:
+                continue  # a concurrent invite/claim/password edit ran mid-read; retry cleanly without clobbering it
+            env_set = env_invites()
+            combined = dict(disk_inv)
+            if db_inv is not None:
+                for h, info in db_inv.items():
+                    if h in _pending_invite_deletes:
+                        continue
+                    if h in combined and not (info or {}).get("code") and (combined[h] or {}).get("code"):
+                        combined[h]["claimed"] = bool((info or {}).get("claimed") or combined[h].get("claimed"))
+                        combined[h]["password_hash"] = (info or {}).get("password_hash") or combined[h].get("password_hash")
+                    else:
+                        combined[h] = {
+                            "code": (info or {}).get("code"),
+                            "claimed": bool((info or {}).get("claimed") or (combined.get(h) or {}).get("claimed")),
+                            "password_hash": (info or {}).get("password_hash") or (combined.get(h) or {}).get("password_hash"),
+                        }
+            else:
+                for h in INVITES:
+                    if h not in combined and h not in _pending_invite_deletes:
+                        combined[h] = INVITE_DETAILS.get(h, {"code": None, "claimed": False})
+
+            INVITES.clear()
+            INVITE_DETAILS.clear()
+            INVITE_CODES.clear()
+
+            INVITES.update(env_set | set(combined.keys()))
+            INVITE_DETAILS.update(combined)
+            for h, info in combined.items():
+                if info and info.get("code"):
+                    INVITE_CODES[info["code"].upper()] = h
+
+            for h in env_set:
+                INVITE_DETAILS.setdefault(h, {"code": None, "claimed": False})
+
+            # Ensure every admin has an invite code while preserving password_hash
+            for adm in sorted(ADMINS):
+                if adm not in INVITES:
                     continue
-                if h in combined and not (info or {}).get("code") and (combined[h] or {}).get("code"):
-                    pass
-                else:
-                    combined[h] = {
-                        "code": (info or {}).get("code"),
-                        "claimed": bool((info or {}).get("claimed") or (combined.get(h) or {}).get("claimed")),
-                        "password_hash": (info or {}).get("password_hash") or (combined.get(h) or {}).get("password_hash"),
-                    }
-        else:
-            for h in INVITES:
-                if h not in combined and h not in _pending_invite_deletes:
-                    combined[h] = INVITE_DETAILS.get(h, {"code": None, "claimed": False})
-
-        INVITES.clear()
-        INVITE_DETAILS.clear()
-        INVITE_CODES.clear()
-
-        INVITES.update(env_set | set(combined.keys()))
-        INVITE_DETAILS.update(combined)
-        for h, info in combined.items():
-            if info and info.get("code"):
-                INVITE_CODES[info["code"].upper()] = h
-
-        for h in env_set:
-            INVITE_DETAILS.setdefault(h, {"code": None, "claimed": False})
-
-        # Ensure every admin has an invite code
-        for adm in sorted(ADMINS):
-            if adm not in INVITES:
-                continue
-            curr = INVITE_DETAILS.get(adm) or {}
-            curr_code = curr.get("code")
-            if ADMIN_CODE:
-                if curr_code != ADMIN_CODE:
-                    INVITE_DETAILS[adm] = {"code": ADMIN_CODE, "claimed": True}
-                    INVITE_CODES[ADMIN_CODE] = adm
-                    new_admin_codes[adm] = ADMIN_CODE
-            elif not curr_code:
-                alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-                code = f"REMI-{''.join(secrets.choice(alphabet) for _ in range(6))}"
-                INVITE_DETAILS[adm] = {"code": code, "claimed": True}
-                INVITE_CODES[code.upper()] = adm
-                new_admin_codes[adm] = code
-                log(f"Website: generated permanent invite code for admin ~{adm} (set REMIDEX_ADMIN_CODE to customize).")
+                curr = INVITE_DETAILS.get(adm) or {}
+                curr_code = curr.get("code")
+                if ADMIN_CODE:
+                    if curr_code != ADMIN_CODE:
+                        if curr_code and INVITE_CODES.get(curr_code.upper()) == adm:
+                            INVITE_CODES.pop(curr_code.upper(), None)
+                        INVITE_DETAILS[adm] = {"code": ADMIN_CODE, "claimed": True, "password_hash": curr.get("password_hash")}
+                        INVITE_CODES[ADMIN_CODE] = adm
+                        new_admin_codes[adm] = ADMIN_CODE
+                elif not curr_code:
+                    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+                    code = f"REMI-{''.join(secrets.choice(alphabet) for _ in range(6))}"
+                    INVITE_DETAILS[adm] = {"code": code, "claimed": True, "password_hash": curr.get("password_hash")}
+                    INVITE_CODES[code.upper()] = adm
+                    new_admin_codes[adm] = code
+                    log(f"Website: generated permanent invite code for admin ~{adm} (set REMIDEX_ADMIN_CODE to customize).")
+        break
+    else:
+        return
 
     save_invites_to_disk()
 
@@ -685,11 +717,13 @@ def invited(handle):
 
 def generate_invite_code(handle):
     """Generate and store a permanent invite code for this handle."""
+    global _invites_epoch
     name = str(handle or "").strip().lstrip("~").lower()
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     suffix = "".join(secrets.choice(alphabet) for _ in range(6))
     code = f"REMI-{suffix}"
     with _invites_lock:
+        _invites_epoch += 1
         _pending_invite_deletes.discard(name)
         INVITES.add(name)
         old_code = (INVITE_DETAILS.get(name) or {}).get("code")
@@ -724,8 +758,10 @@ def generate_invite_code(handle):
 
 def add_invite(handle):
     """Add a handle to the invite list (cache + disk + Neon if configured). Returns whether it worked."""
+    global _invites_epoch
     name = str(handle or "").strip().lstrip("~").lower()
     with _invites_lock:
+        _invites_epoch += 1
         _pending_invite_deletes.discard(name)
         INVITES.add(name)
         INVITE_DETAILS.setdefault(name, {"code": None, "claimed": False})
@@ -759,8 +795,10 @@ def add_invite(handle):
 
 def remove_invite(handle):
     """Remove a handle and its code from the invite list."""
+    global _invites_epoch
     name = str(handle or "").strip().lstrip("~").lower()
     with _invites_lock:
+        _invites_epoch += 1
         INVITES.discard(name)
         info = INVITE_DETAILS.pop(name, None)
         if info and info.get("code"):
@@ -768,10 +806,14 @@ def remove_invite(handle):
         for c in [k for k, v in INVITE_CODES.items() if v == name]:
             del INVITE_CODES[c]
     save_invites_to_disk()
-    sessions.drop(handle=name)
+    if sessions:
+        sessions.drop(handle=name)
+    relay_hub.disconnect(name)
     home = USERS_DIR / name
     if home.exists():
-        scheduler.hold(home)
+        if scheduler is not None:
+            scheduler.hold(home)
+            scheduler.stop(home)
         desks.stop(home)
     if not DATABASE_URL:
         log(f"Website: uninvited ~{name} (cache + disk, no Neon).")
@@ -810,11 +852,15 @@ def is_admin(handle):
 
 def _invite_refresh_loop():
     """Re-fetch invites and sync user/shared/session state to Neon every INVITE_REFRESH seconds."""
+    global _seed_pending
     while True:
         try:
             time.sleep(INVITE_REFRESH)
             if DATABASE_URL and not _db_restored:
                 restore_all_from_db(retries=1)
+            if _seed_pending and (_db_restored or not DATABASE_URL):
+                add_seed()
+                _seed_pending = False
             refresh_invites()
             if sessions:
                 sessions.sync_all_to_db()
@@ -1387,10 +1433,20 @@ class RelayHub:
     def register(self, handle):
         sid = secrets.token_hex(8)
         q = queue.Queue(maxsize=64)
+        evict = []
         with self.lock:
-            self.streams.setdefault(handle, {})[sid] = q
+            bucket = self.streams.setdefault(handle, {})
+            while len(bucket) >= 4:
+                old_sid = next(iter(bucket))
+                evict.append(bucket.pop(old_sid))
+            bucket[sid] = q
             st = self.status_by_handle.setdefault(handle, {})
             st["seen_at"] = time.time()
+        for old_q in evict:
+            try:
+                old_q.put_nowait(None)
+            except queue.Full:
+                pass
         return sid, q
 
     def unregister(self, handle, sid):
@@ -1400,6 +1456,17 @@ class RelayHub:
                 bucket.pop(sid, None)
                 if not bucket:
                     self.streams.pop(handle, None)
+
+    def disconnect(self, handle):
+        """Closes all active companion streams for handle (e.g. token rotation or invite revocation)."""
+        with self.lock:
+            bucket = self.streams.pop(handle, None) or {}
+            queues = list(bucket.values())
+        for q in queues:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
 
     def hello(self, handle, info):
         with self.lock:
@@ -1445,18 +1512,19 @@ class RelayHub:
             return {"status": 503, "error": "companion_offline"}
         call_id = secrets.token_hex(12)
         ev = threading.Event()
+        url = req.get("url") or ""
         with self.lock:
-            self.pending[call_id] = {"handle": handle, "event": ev, "result": None}
+            self.pending[call_id] = {"handle": handle, "url": url, "event": ev, "result": None}
         job = {
             "id": call_id,
             "method": req.get("method") or "GET",
-            "url": req.get("url") or "",
+            "url": url,
             "headers": req.get("headers") or {},
             "body": req.get("body"),
             "body_b64": req.get("body_b64"),
         }
         delivered = False
-        for q in bucket:
+        for q in reversed(bucket):  # prefer newest stream first so reconnecting doesn't starve behind stale sockets
             try:
                 q.put_nowait(job)
                 delivered = True
@@ -1475,20 +1543,41 @@ class RelayHub:
             entry = self.pending.pop(call_id, None) or {}
         return entry.get("result") or {"status": 502, "error": "empty_reply"}
 
+    def abort_call(self, call_id, error="companion_disconnected"):
+        with self.lock:
+            entry = self.pending.get(str(call_id or ""))
+            if not entry or entry.get("result") is not None:
+                return
+            entry["result"] = {"status": 503, "error": error}
+            entry["event"].set()
+
     def reply(self, handle, data):
         call_id = str(data.get("id") or "")
+        try:
+            st = int(data.get("status") or 0)
+        except (ValueError, TypeError):
+            st = 0
+        hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+        txt = data.get("text") if isinstance(data.get("text"), str) else None
+        b64 = data.get("body_b64") if isinstance(data.get("body_b64"), str) else None
+        sample = txt[:4096] if txt is not None else b""
+        if not sample and b64 and st == 403:
+            try:
+                sample = base64.b64decode(b64[:6000])
+            except Exception:
+                sample = b""
+        cf = bool(data.get("cf_challenge")) or relay.has_cf_challenge(st, hdrs, sample)
         with self.lock:
             entry = self.pending.get(call_id)
             if not entry or entry["handle"] != handle:
                 return False
-            st = int(data.get("status") or 0)
-            hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
-            txt = data.get("text") if isinstance(data.get("text"), str) else None
-            b64 = data.get("body_b64") if isinstance(data.get("body_b64"), str) else None
-            cf = bool(data.get("cf_challenge")) or (txt is not None and relay.has_cf_challenge(st, hdrs, txt))
             info = self.status_by_handle.setdefault(handle, {})
             info["seen_at"] = time.time()
-            info["cf_blocked"] = cf
+            call_host = (urllib.parse.urlparse(entry.get("url") or "").hostname or "").lower()
+            if cf:
+                info["cf_blocked"] = True
+            elif st > 0 and call_host != "pfp.remilia.net":
+                info["cf_blocked"] = False
             entry["result"] = {
                 "status": st,
                 "headers": hdrs,
@@ -1520,6 +1609,8 @@ def welcome(run, handle):
         return None
     home = USERS_DIR / name
     desks.stop(run.home)  # (its dashboard and sign-in are done)
+    if not home.exists() and DATABASE_URL:
+        restore_user_from_db(name)
     scheduler.hold(home)
     try:
         new = not home.exists()
@@ -1573,6 +1664,12 @@ def sign_in_page():
 
 
 _feed_deque = collections.deque(maxlen=social.FEED_SHOWN)
+try:
+    _existing_feed = bot.read_json(social.REMILIA_FEED_FILE).get("events")
+    if isinstance(_existing_feed, list):
+        _feed_deque.extend(e for e in _existing_feed if isinstance(e, dict))
+except Exception:
+    pass
 
 
 def _companion_zip_bytes():
@@ -1761,6 +1858,7 @@ class Handler(BaseHTTPRequestHandler):
     def sign_in(self, path, home):
         """The sign-in page's questions (see signin.html and dashboard.Handler.sign_in): passed on to the sign-in's own
         dashboard, in its own folder. GET /api/sign-in says how it's going; once it has worked, the person is let in."""
+        global _invites_epoch
         pending = self.cookies().get(PENDING)
         with signins_lock:
             run = signins.get(pending) if pending else None
@@ -1795,6 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 cookies=[self.cookie(PENDING, "", 0)])
                     if actual_code:
                         with _invites_lock:
+                            _invites_epoch += 1
                             if actual_handle in INVITE_DETAILS:
                                 INVITE_DETAILS[actual_handle]["claimed"] = True
                         save_invites_to_disk()
@@ -1828,6 +1927,7 @@ class Handler(BaseHTTPRequestHandler):
                         keep_placeholder = bool(code_target and code_target != actual_handle and code_target in env_invites())
                         remove_placeholder = bool(code_target and code_target != actual_handle and not keep_placeholder)
                         with _invites_lock:
+                            _invites_epoch += 1
                             _pending_invite_deletes.discard(actual_handle)
                             INVITES.add(actual_handle)
                             INVITE_DETAILS[actual_handle] = {"code": run_code, "claimed": True}
@@ -1858,6 +1958,9 @@ class Handler(BaseHTTPRequestHandler):
                                             db.rollback()
                                         except Exception:
                                             pass
+                                        if remove_placeholder:
+                                            with _invites_lock:
+                                                _pending_invite_deletes.add(code_target)
                                         _reset_db()
                     else:
                         desks.stop(run.home)
@@ -1879,13 +1982,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(409, b"No sign-in under way")
             status, said = self.ask_desk(run.home, "POST", path, body)
             return self.answer_json(said, status) if status else self.answer(503, b"Try again in a minute")
+        try:
+            asked = json.loads(body or b"{}")
+        except ValueError:
+            asked = {}
+        if isinstance(asked, dict) and (asked.get("mode") == "password" or "email" not in asked):
+            return self._sign_in_password(asked, home)
+        created_pending = None
         if run is None:
-            try:
-                asked = json.loads(body or b"{}")
-            except ValueError:
-                asked = {}
-            if isinstance(asked, dict) and (asked.get("mode") == "password" or "email" not in asked):
-                return self._sign_in_password(asked, home)
             target_handle = str(asked.get("handle") or "").strip().lstrip("~").lower() if isinstance(asked, dict) else ""
             provided_code = str(asked.get("code") or "").strip().upper() if isinstance(asked, dict) else ""
             authed_home = home is not None and invited(home.name) and (not target_handle or target_handle == home.name)
@@ -1919,8 +2023,12 @@ class Handler(BaseHTTPRequestHandler):
                 started_from[address] = recent + [time.time()]
                 run, pending = SignIn(address, target_handle=target_handle, code=provided_code), secrets.token_urlsafe(24)
                 signins[pending] = run
+                created_pending = pending
         status, said = self.ask_desk(run.home, "POST", path, body)
         if not status:
+            if created_pending:
+                with signins_lock:
+                    signins.pop(created_pending, None)
             return self.answer(503, b"Try again in a minute")
         return self.answer_json(said, status, cookies=[self.cookie(PENDING, pending, SIGN_IN_KEPT)])
 
@@ -1930,6 +2038,8 @@ class Handler(BaseHTTPRequestHandler):
         if not HANDLE.fullmatch(name):
             return self.answer_json({"signed_in": False, "error": "Invalid RemiliaNET handle"}, status=400)
         home = USERS_DIR / name
+        if not home.exists() and DATABASE_URL:
+            restore_user_from_db(name)
         scheduler.hold(home)
         try:
             new = not home.exists()
@@ -1960,31 +2070,36 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _claim_invite_for(self, target_handle, provided_code):
-        """Claims a placeholder/handle invite code on password setup using the same anti-hijack rules as OIDC."""
+        """Claims a placeholder/handle invite code on initial password setup using strict anti-hijack rules."""
+        global _invites_epoch
         save_disk = False
         db_claim = None
         with _invites_lock:
             open_invites = "*" in INVITES
             if open_invites:
-                return target_handle or "guest", None
+                chosen = target_handle or "guest"
+                if not HANDLE.fullmatch(chosen):
+                    return None, "Valid RemiliaNET handle required"
+                if is_admin(chosen) or (USERS_DIR / chosen).exists():
+                    return None, "Valid invite code required for this account"
+                return chosen, None
             code_target = INVITE_CODES.get(provided_code) if provided_code else None
             if not code_target:
-                if target_handle and target_handle in INVITES and not ((INVITE_DETAILS.get(target_handle) or {}).get("code")):
-                    return target_handle, None
                 return None, "Valid invite code required to create your RemiDex password"
             info = INVITE_DETAILS.get(code_target) or {}
             chosen = target_handle or code_target
             if not HANDLE.fullmatch(chosen):
                 return None, "Valid RemiliaNET handle required"
             if code_target == chosen:
+                _invites_epoch += 1
                 INVITE_DETAILS[chosen]["claimed"] = True
                 save_disk = True
             else:
-                if is_admin(code_target) or info.get("claimed") or (USERS_DIR / code_target).exists():
+                if (is_admin(code_target) or info.get("claimed") or (USERS_DIR / code_target).exists()
+                        or is_admin(chosen) or chosen in INVITES or (USERS_DIR / chosen).exists()):
                     return None, "Valid invite code required for this account"
-                if chosen in INVITES:
-                    return chosen, None
                 keep_placeholder = code_target in env_invites()
+                _invites_epoch += 1
                 _pending_invite_deletes.discard(chosen)
                 INVITES.add(chosen)
                 INVITE_DETAILS[chosen] = {"code": provided_code, "claimed": True}
@@ -2019,11 +2134,14 @@ class Handler(BaseHTTPRequestHandler):
                             db.rollback()
                         except Exception:
                             pass
+                        if not c_keep:
+                            with _invites_lock:
+                                _pending_invite_deletes.add(c_target)
                         _reset_db()
         return chosen, None
 
     def _sign_in_password(self, asked, home):
-        """POST /api/sign-in with RemiDex password (+ optional invite code for first-time setup)."""
+        """POST /api/sign-in with RemiDex password (+ invite code for first-time setup)."""
         address = self.address()
         with signins_lock:
             recent = [t for t in started_from.get(address, []) if time.time() - t < SIGN_INS_PER_ADDRESS[1]]
@@ -2041,30 +2159,34 @@ class Handler(BaseHTTPRequestHandler):
         authed_home = home is not None and invited(home.name) and (not target_handle or target_handle == home.name)
         if authed_home:
             target_handle = home.name
+        elif not target_handle and provided_code:
+            with _invites_lock:
+                target_handle = INVITE_CODES.get(provided_code, "")
         stored = _stored_password_hash(target_handle) if target_handle else None
 
-        if stored and not provided_code:
+        if stored:
             if not invited(target_handle):
                 return self.answer_json({"signed_in": False, "error": "RemiDex is invite-only right now"}, status=403)
+            if provided_code and not authed_home:
+                with _invites_lock:
+                    code_owner = INVITE_CODES.get(provided_code)
+                if code_owner != target_handle:
+                    return self.answer_json({"signed_in": False, "error": "Valid invite code required for this account"}, status=403)
             if not _verify_password(password, stored):
                 return self.answer_json({"signed_in": False, "error": "Incorrect handle or RemiDex password"}, status=403)
             return self._finish_password_login(target_handle)
 
-        # Setting a password for the first time (or resetting via valid invite code)
+        # Setting a password for the first time
         if len(password) < 8:
             return self.answer_json({"signed_in": False, "error": "Choose a RemiDex password at least 8 characters long"}, status=400)
-        if authed_home and not stored:
+        if authed_home:
             return self._finish_password_login(target_handle, new_pw=password)
         if provided_code or "*" in INVITES:
             chosen, err = self._claim_invite_for(target_handle, provided_code)
             if err:
                 return self.answer_json({"signed_in": False, "error": err}, status=403)
-            if stored and not _verify_password(password, stored):
-                # Allow reset only if they explicitly provided their matching permanent invite code
-                with _invites_lock:
-                    expected_code = ((INVITE_DETAILS.get(chosen) or {}).get("code") or "").strip().upper()
-                if not (provided_code and expected_code and provided_code == expected_code):
-                    return self.answer_json({"signed_in": False, "error": "Incorrect password"}, status=403)
+            if _stored_password_hash(chosen):
+                return self.answer_json({"signed_in": False, "error": "Password already set; sign in with your RemiDex password"}, status=403)
             return self._finish_password_login(chosen, new_pw=password)
 
         if target_handle and invited(target_handle):
@@ -2081,6 +2203,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer_json({"handle": home.name, "token": tok, "status": relay_hub.status(home.name)})
             if self.command == "POST" and not by_bearer:
                 tok = _companion_token_for(home, rotate=True)
+                relay_hub.disconnect(home.name)
                 threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
                 return self.answer_json({"handle": home.name, "token": tok, "status": relay_hub.status(home.name)})
             return self.answer(405, b"Not allowed")
@@ -2097,30 +2220,41 @@ class Handler(BaseHTTPRequestHandler):
             _save_password_hash(home.name, _hash_password(pw))
             threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
             return self.answer_json({"ok": True})
+        if path in ("/api/companion/stream", "/api/companion/reply", "/api/companion/hello", "/api/companion/feed") and not by_bearer:
+            return self.answer(401, b"Companion Bearer token required")
         if path == "/api/companion/stream" and self.command == "GET":
-            sid, q = relay_hub.register(home.name)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            for name, value in HEADERS:
-                self.send_header(name, value)
-            self.end_headers()
+            sid = None
+            active_call_id = None
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                for name, value in HEADERS:
+                    self.send_header(name, value)
+                self.end_headers()
+                sid, q = relay_hub.register(home.name)
                 hello = json.dumps({"handle": home.name, "sid": sid}).encode("utf-8")
                 self.wfile.write(b"event: hello\ndata: " + hello + b"\n\n")
                 self.wfile.flush()
                 while True:
                     try:
                         job = q.get(timeout=15)
+                        if job is None:
+                            break
+                        active_call_id = job.get("id")
                         payload = json.dumps(job).encode("utf-8")
                         self.wfile.write(b"event: call\ndata: " + payload + b"\n\n")
+                        self.wfile.flush()
+                        active_call_id = None
                     except queue.Empty:
                         self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
+                        self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+                if active_call_id:
+                    relay_hub.abort_call(active_call_id, "companion_disconnected")
             finally:
-                relay_hub.unregister(home.name, sid)
+                if sid is not None:
+                    relay_hub.unregister(home.name, sid)
             return
         if self.command != "POST":
             return self.answer(405, b"Not allowed")
@@ -2146,6 +2280,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def check_invite(self):
         """POST /api/invited {"code"} or {"handle"}: validates code and returns associated handle."""
+        address = self.address()
+        now = time.time()
+        with _invite_checks_lock:
+            recent = [t for t in _invite_checks.get(address, []) if now - t < 300]
+            if len(recent) >= 30:
+                return self.answer_json({"invited": False, "error": "Too many invite checks. Try again in a few minutes"}, status=429)
+            _invite_checks[address] = recent + [now]
         try:
             asked = json.loads(self.body() or b"{}")
         except ValueError:
@@ -2286,14 +2427,25 @@ class Handler(BaseHTTPRequestHandler):
         """Passes the request on to home's dashboard as it is (a picture, a change, the live connection...), and its answer
         back as it comes. The dashboard sees it come from itself; the person's RemiDex cookie stays here."""
         try:
+            raw_len = self.headers.get("Content-Length")
+            content_len = int(raw_len) if raw_len is not None else 0
+        except (ValueError, TypeError):
+            return self.answer(400, b"Bad Content-Length")
+        if content_len < 0:
+            return self.answer(400, b"Bad Content-Length")
+        if content_len > 105 * 1024 * 1024:
+            return self.answer(413, b"Payload too large")
+        try:
+            body = self.rfile.read(content_len) if content_len > 0 else b""
+        except OSError:
+            return self.answer(400, b"Incomplete request body")
+        try:
             port = desks.port(home)
         except RuntimeError:
             return self.answer(503, b"Your dashboard is starting. Try again in a moment.")
         desks.using(home, 1)
         connection = None
         answered = False
-        content_len = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(content_len) if content_len > 0 else b""
         try:
             for attempt in range(4):
                 try:
@@ -2304,7 +2456,10 @@ class Handler(BaseHTTPRequestHandler):
                         connection.putheader("Origin", f"http://127.0.0.1:{port}")  # (checked above: it's the site's own page)
                     for name in PASSED_ON:
                         if self.headers.get(name) is not None:
-                            connection.putheader(name, self.headers[name])
+                            if name == "Content-Length":
+                                connection.putheader(name, str(len(body)))
+                            else:
+                                connection.putheader(name, self.headers[name])
                     connection.endheaders()
                     if body:
                         connection.send(body)
@@ -2438,14 +2593,17 @@ def drop_root():
 
 
 def main():
-    global sessions, scheduler
+    global sessions, scheduler, _seed_pending
     drop_root()
     for folder in (DATA, USERS_DIR, SHARED_DIR, SIGNING_IN_DIR):
         folder.mkdir(parents=True, exist_ok=True)
     relay_hub.start()
     ensure_invites_table()  # make sure Neon tables exist (invites, sessions, user_state, shared_state)
     restore_all_from_db(retries=3)  # restore ephemeral disk state from Neon before seeding so Neon stats aren't overwritten
-    add_seed()
+    if not DATABASE_URL or _db_restored:
+        add_seed()
+    else:
+        _seed_pending = True
     sessions = Sessions(SESSIONS_FILE)
     sessions.sync_all_to_db()
     scheduler = Scheduler(rounds_most())

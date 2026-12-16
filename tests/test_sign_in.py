@@ -5,6 +5,7 @@ command line or a file); a page only shows its own sign-in's errors; and a first
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -265,4 +266,24 @@ ok(pb.read_json(tmp / "state.json") == {"handle": "me", "next_slot_at": 5}, "sig
 ok(pb.read_json(tmp / "overrides.json") == {"social": {"pokes": True}}, "and keeps your switches")
 ok("RemiDex" in LOGIN_HELP and "remidex.xyz" in LOGIN_HELP, "the signed-out note points at the website")
 ok(not hasattr(browser, "login"), "there's no other way to sign in")
+
+# ---- standalone needs_code=False and companion Handler.claim() without cookies.json
+pb.write_json(tmp / "state.json", {"handle": "me"})
+(tmp / "cookies.json").unlink(missing_ok=True)
+sig_st, _, sig_body = ask("/api/sign-in")
+ok(sig_st == 200 and json.loads(sig_body).get("needs_code") is False,
+   "standalone GET /api/sign-in explicitly sets needs_code=False so signin.html shows email/password")
+orig_relay_env = os.environ.get("REMIDEX_RELAY_URL")
+claim_file = pb.CLAIM_FILE
+support.patch(CLAIM_FILE=tmp / "claim.json")
+try:
+    os.environ["REMIDEX_RELAY_URL"] = "http://127.0.0.1:9"
+    cl_st, _ = send({"action": "catchBeetle"}, path="/api/claim")
+    ok(cl_st == 200, f"POST /api/claim works in companion relay mode without local cookies.json ({cl_st})")
+finally:
+    support.patch(CLAIM_FILE=claim_file)
+    if orig_relay_env is None:
+        os.environ.pop("REMIDEX_RELAY_URL", None)
+    else:
+        os.environ["REMIDEX_RELAY_URL"] = orig_relay_env
 ok.done()

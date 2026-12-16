@@ -496,6 +496,17 @@ def goal_needs(qid, found, owned, slot3, beetles, again=False):
     again: the quest was done before and is being done again, so it counts only what you hold now."""
     if again:
         found = owned
+    else:
+        if qid == "species_10" and len(found & beetles) >= 10:
+            return []
+        if qid == "species_20" and len(found & beetles) >= 20:
+            return []
+        if qid == "mithril" and any(k in found for k in ("monarch", "pond", *MITHRIL_SPECIALS)):
+            return []
+        if qid == "adamantine" and any(k in found for k in ("goliath", "stag", "bombardier", *ADAMANTINE_SPECIALS)):
+            return []
+        if qid == "diamond" and any(k in found for k in ("golden", "mars_rhino")):
+            return []
     left = []
     for need in GOALS.get(qid, []):
         if need == "slot3":
@@ -588,7 +599,12 @@ def craftable(book, items, game):
         left, used = dict(have), []
         ok = True
         for x in sorted(r["in"], key=lambda x: x.startswith("@")):  # exact items first, then "any ..." slots
-            options = [x] if not x.startswith("@") else sorted(resolve_group(x[1:], book, items), key=lambda k: -left.get(k, 0))
+            if not x.startswith("@"):
+                options = [x]
+            elif r["mode"] == "smash":
+                options = sorted(resolve_group(x[1:], book, items), key=lambda k: (k in ("green", "purple"), -left.get(k, 0)))
+            else:
+                options = sorted(resolve_group(x[1:], book, items), key=lambda k: -left.get(k, 0))
             pick = next((k for k in options if left.get(k, 0) > 0), None)
             if not pick:
                 ok = False

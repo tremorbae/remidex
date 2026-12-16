@@ -4,7 +4,9 @@ and signs in via direct HTTP."""
 import base64
 import hashlib
 import html
+import http.client
 import json
+import os
 import queue
 import re
 import secrets
@@ -99,20 +101,27 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _SAFE_SITE_HOST = urllib.parse.urlparse(SITE).netloc.lower()
 
 
-def _is_oidc_url(url):
+def _is_oidc_url(url, require_oidc_path=False):
     parsed = urllib.parse.urlparse(url)
+    if parsed.username or parsed.password or parsed.port is not None:
+        return False
     host = (parsed.hostname or "").lower()
     expected_scheme = urllib.parse.urlparse(SITE).scheme.lower()
-    return parsed.scheme.lower() in (expected_scheme, "https") and (
-        host == _SAFE_SITE_HOST.split(":")[0] or host == "remilia.net" or host.endswith(".remilia.net")
-    )
+    if parsed.scheme.lower() not in (expected_scheme, "https"):
+        return False
+    if not (host == _SAFE_SITE_HOST.split(":")[0] or host == "remilia.net" or host.endswith(".remilia.net")):
+        return False
+    if require_oidc_path and not (parsed.path or "").startswith("/oidc/"):
+        return False
+    return True
 
 
 class Site:
     """An HTTP client session with remilia.net, with persistent cookies and sign-in."""
 
-    def __init__(self, *args, cookies_file=None, **kwargs):
+    def __init__(self, *args, cookies_file=None, direct=False, **kwargs):
         self.cookies_file = cookies_file or COOKIES_FILE
+        self.direct = bool(direct)
         self.cookies = {}
         self.look = None
         self._step = None
@@ -122,6 +131,7 @@ class Site:
         self.load_cookies()
 
     def load_cookies(self):
+        self.cookies.clear()
         saved = read_json(self.cookies_file).get("cookies") or []
         for c in saved:
             if isinstance(c, dict) and "name" in c and "value" in c:
@@ -149,14 +159,29 @@ class Site:
                 elif k in self.cookies:
                     del self.cookies[k]
 
+    def _use_relay(self, target):
+        return not self.direct and relay.active() and relay.is_remilia_url(target)
+
     def _relay_handle(self):
-        return read_json(STATE_FILE).get("handle") or Path(APP_DIR).name
+        for cand in (
+            os.environ.get("REMIDEX_HANDLE"),
+            read_json(STATE_FILE).get("handle"),
+            self.cookies_file.parent.name,
+            Path(APP_DIR).name,
+        ):
+            if isinstance(cand, str):
+                clean = cand.strip().lstrip("~").lower()
+                if clean and clean != "site":
+                    return clean
+        return ""
 
     def api(self, method, path, body=None, _retry_auth=True):
         """Sends an HTTP request with saved sign-in cookies (or routes via Browser Relay when active).
         Status 0 means it couldn't be sent or connection failed."""
-        url = SITE + path if path.startswith("/") else path
-        if relay.active() and relay.is_remilia_url(url):
+        url = SITE + path if str(path).startswith("/") else str(path)
+        parsed = urllib.parse.urlparse(url)
+        is_oidc = (parsed.path or "").startswith("/oidc/")
+        if self._use_relay(url):
             req_headers = {"Accept": "application/json"}
             if body is not None:
                 req_headers["Content-Type"] = "application/json"
@@ -164,7 +189,7 @@ class Site:
             if cf:
                 note_health(0)
                 return 403, {"error": "Cloudflare check required in Chrome on www.remilia.net", "cf_challenge": True}
-            if err in ("companion_offline", "companion_busy", "companion_timeout") or str(err or "").startswith("relay_error:"):
+            if err in ("companion_offline", "companion_busy", "companion_timeout", "relay_inactive", "bad_relay_payload") or str(err or "").startswith("relay_error:"):
                 note_health(0)
                 return 0, {"error": err}
             try:
@@ -179,11 +204,15 @@ class Site:
             "Referer": SITE + "/",
             "Origin": SITE,
         }
-        cookie_hdr = self._cookie_header()
-        if cookie_hdr:
-            headers["Cookie"] = cookie_hdr
-        if "authToken" in self.cookies:
-            headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
+        same_origin = (parsed.scheme.lower(), parsed.netloc.lower()) == (
+            urllib.parse.urlparse(SITE).scheme.lower(), _SAFE_SITE_HOST
+        )
+        if same_origin:
+            cookie_hdr = self._cookie_header()
+            if cookie_hdr:
+                headers["Cookie"] = cookie_hdr
+            if "authToken" in self.cookies:
+                headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -192,31 +221,33 @@ class Site:
         for _ in range(5):
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    self._update_cookies(resp.headers)
+                    if same_origin:
+                        self._update_cookies(resp.headers)
                     raw = resp.read()
                     status = resp.status
                     try:
                         result_body = json.loads(raw.decode("utf-8", "replace")) if raw else None
                     except Exception:
                         result_body = None
-                    if status == 401 and _retry_auth and not str(path).startswith("/oidc/") and self.cookies.get("refreshToken"):
+                    if status == 401 and _retry_auth and not is_oidc and self.cookies.get("refreshToken"):
                         if self.refresh_token():
                             return self.api(method, path, body, _retry_auth=False)
                     note_health(status)
                     return status, result_body
             except urllib.error.HTTPError as e:
-                self._update_cookies(e.headers)
+                if same_origin:
+                    self._update_cookies(e.headers)
                 raw = e.read()
                 try:
                     result_body = json.loads(raw.decode("utf-8", "replace")) if raw else None
                 except Exception:
                     result_body = None
-                if e.code == 401 and _retry_auth and not str(path).startswith("/oidc/") and self.cookies.get("refreshToken"):
+                if e.code == 401 and _retry_auth and not is_oidc and self.cookies.get("refreshToken"):
                     if self.refresh_token():
                         return self.api(method, path, body, _retry_auth=False)
                 note_health(e.code)
                 return e.code, result_body
-            except (urllib.error.URLError, socket.timeout, OSError):
+            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError):
                 note_health(0)
                 if method not in ("GET", "HEAD"):
                     return 0, None  # a craft, poke or claim may have gone through: never duplicate mutating calls
@@ -245,19 +276,21 @@ class Site:
                 self.look = {"userHandle": handle, "userId": body.get("userId") or body.get("id"), "displayName": name,
                              "theme": body.get("theme"), "color": body.get("color"), "pfpUrl": pic}
                 return handle, status
-            if time.time() >= deadline or status == 401:
+            cf_hit = status == 403 and isinstance(body, dict) and bool(body.get("cf_challenge"))
+            relay_fail = (not self.direct and relay.active() and status in (0, 403))
+            if time.time() >= deadline or status == 401 or cf_hit or relay_fail:
                 return None, status
             time.sleep(2)
 
     def require_sign_in(self):
         handle, status = self.signed_in_handle(wait=3)
-        if not handle and status == 401 and not relay.active() and self.cookies.get("refreshToken") and self.refresh_token():
+        if not handle and status == 401 and (self.direct or not relay.active()) and self.cookies.get("refreshToken") and self.refresh_token():
             handle, status = self.signed_in_handle(wait=3)
         if handle:
-            if not relay.active():
+            if self.direct or not relay.active():
                 self.save_cookies()
             return handle
-        if relay.active():
+        if not self.direct and relay.active():
             st = relay.status(self._relay_handle())
             if (st and st.get("cf_blocked")) or status == 403:
                 raise RuntimeError("RemiliaNET needs a Cloudflare check in your Chrome browser — open www.remilia.net and refresh")
@@ -270,7 +303,7 @@ class Site:
 
     def restore_sign_in(self):
         self.load_cookies()
-        if self.cookies.get("refreshToken"):
+        if (self.direct or not relay.active()) and self.cookies.get("refreshToken"):
             self.refresh_token()
         self.require_sign_in()
 
@@ -358,12 +391,15 @@ class Site:
         self.save_cookies()
         return None
 
-    def download(self, path):
-        """Downloads a file from the site (attaching credentials only for SITE's own origin)."""
-        url = SITE + path if path.startswith("/") else path
-        if relay.active() and relay.is_remilia_url(url):
+    def download_checked(self, path):
+        """Downloads a file from the site (attaching credentials only for SITE's own origin).
+        Returns (bytes, 200) on success or (None, status_code_or_0) on failure."""
+        url = SITE + path if str(path).startswith("/") else str(path)
+        if self._use_relay(url):
             st, _, raw_bytes, cf, err = relay.request(self._relay_handle(), "GET", url, timeout=30)
-            return raw_bytes[:10 * 1024 * 1024] if st == 200 and not cf and not err else None
+            if st == 200 and not cf and not err:
+                return raw_bytes[:10 * 1024 * 1024], 200
+            return None, 403 if cf else (0 if err else st)
         headers = {"User-Agent": USER_AGENT}
         parsed = urllib.parse.urlparse(url)
         same_origin = (parsed.scheme.lower(), parsed.netloc.lower()) == (
@@ -378,9 +414,15 @@ class Site:
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read(10 * 1024 * 1024) if resp.status == 200 else None
-        except OSError:
-            return None
+                return (resp.read(10 * 1024 * 1024), 200) if resp.status == 200 else (None, resp.status)
+        except urllib.error.HTTPError as e:
+            return None, e.code
+        except (OSError, http.client.HTTPException, ValueError):
+            return None, 0
+
+    def download(self, path):
+        """Downloads a file from the site (attaching credentials only for SITE's own origin)."""
+        return self.download_checked(path)[0]
 
     def upload(self, path):
         """Uploads a picture or video to RemiliaNET for chat. Returns (media_id, None) or (None, error)."""
@@ -402,6 +444,12 @@ class Site:
         elif path.suffix in (".mp4", ".webm"):
             content_type = f"video/{path.suffix[1:]}"
 
+        if self._use_relay(f"{SITE}/media/upload/"):
+            try:
+                if path.stat().st_size > 11_500_000:
+                    return None, "the file is too large for companion upload"
+            except OSError:
+                return None, "file not found"
         file_data = path.read_bytes()
         body = (
             f"--{boundary}\r\n"
@@ -409,7 +457,7 @@ class Site:
             f"Content-Type: {content_type}\r\n\r\n"
         ).encode("utf-8") + file_data + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-        if relay.active():
+        if self._use_relay(f"{SITE}/media/upload/"):
             st, _, raw_bytes, cf, err = relay.request(
                 self._relay_handle(),
                 "POST",
@@ -418,12 +466,18 @@ class Site:
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 timeout=60,
             )
-            if cf or err or st != 200:
+            if cf or err or st not in (200, 201):
                 note_health(0 if cf or err else st)
-                return None, "Cloudflare check required in Chrome" if cf else f"the upload was refused (HTTP {st})"
+                if cf:
+                    return None, "Cloudflare check required in Chrome"
+                if err:
+                    return None, f"upload failed ({err})"
+                return None, f"the upload was refused (HTTP {st})"
             try:
                 data = json.loads(raw_bytes.decode("utf-8", "replace")) if raw_bytes else {}
             except Exception:
+                data = {}
+            if not isinstance(data, dict):
                 data = {}
             token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
             if not token:
@@ -449,28 +503,32 @@ class Site:
                         data = json.loads(raw) if raw else {}
                     except Exception:
                         data = {}
+                    if not isinstance(data, dict):
+                        data = {}
                     token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
-                    if resp.status != 200 or not token:
+                    if resp.status not in (200, 201) or not token:
                         note_health(resp.status)
                         return None, "the upload was refused"
-            except Exception as e:
+            except (OSError, http.client.HTTPException, ValueError) as e:
                 note_health(0)
                 return None, f"upload failed: {e}"
 
         status, res = self.api("POST", "/media/upload/confirm", {"tokens": [token]})
-        media_list = (res or {}).get("media") or []
-        if media_list and isinstance(media_list[0], dict) and media_list[0].get("media_id"):
+        media_list = (res.get("media") if isinstance(res, dict) else None) or []
+        if status in (200, 201) and isinstance(media_list, list) and media_list and isinstance(media_list[0], dict) and media_list[0].get("media_id"):
             note_health(200)
             return media_list[0]["media_id"], None
         return None, f"the upload wasn't confirmed (HTTP {status})"
 
     def chat_send(self, chat_id, kind, payload, expect):
         """Sends a chat message or reaction."""
-        # When called in testing or when endpoint is available
         status, body = self.api("POST", f"/api/chats/{chat_id}/messages", payload)
         if status in (200, 201):
             return {"ok": True}
-        return {"ok": False, "error": f"Chat send refused (HTTP {status})"}
+        msg = (body.get("error") or body.get("message")) if isinstance(body, dict) else None
+        if status == 0:
+            return {"ok": None, "error": msg or "No response from RemiliaNET (it may still have sent)"}
+        return {"ok": False, "error": msg or f"Chat send refused (HTTP {status})"}
 
     def close(self):
         """Closes the session."""
@@ -774,7 +832,7 @@ class Site:
             if not action:
                 return "RemiliaNET's sign-in form didn't open. Try again in a minute"
             action = urllib.parse.urljoin(final_url, action)
-            if not _is_oidc_url(action):
+            if not _is_oidc_url(action, require_oidc_path=True):
                 return "RemiliaNET's sign-in form pointed outside its sign-in origin"
 
             post_data = urllib.parse.urlencode({
@@ -872,6 +930,8 @@ class Site:
                 otp_action_match = re.search(r'["\']loginAction["\']\s*:\s*["\']([^"\']+)["\']', page2_html)
                 otp_action = html.unescape(otp_action_match.group(1).replace(r"\/", "/")) if otp_action_match else (html.unescape(p2.action) if p2.action else None)
                 otp_action = urllib.parse.urljoin(page2_url, otp_action) if otp_action else None
+                if otp_action and not _is_oidc_url(otp_action, require_oidc_path=True):
+                    return "RemiliaNET's two-factor form pointed outside its sign-in origin"
                 self._otp_context = {"action": otp_action, "verifier": verifier, "referer": page2_url}
                 self._step = {"page": "login-otp.ftl", "error": err_msg}
                 return self.finish_steps(ask_code)
@@ -909,9 +969,12 @@ def new_here():
 
 
 def signed_out():
-    if bool(read_json(STATE_FILE).get("needs_login")):
+    state = read_json(STATE_FILE)
+    if bool(state.get("needs_login")):
         return True
-    return False if relay.active() else not COOKIES_FILE.exists()
+    if relay.active():
+        return not COOKIES_FILE.exists() and not bool(state.get("handle"))
+    return not COOKIES_FILE.exists()
 
 
 def finish_sign_in(cookies, first_time, handle=None):
@@ -919,8 +982,10 @@ def finish_sign_in(cookies, first_time, handle=None):
         first_sign_in_defaults()
     write_json(COOKIES_FILE, {"cookies": cookies})
     state = read_json(STATE_FILE)
-    if handle:
-        state["handle"] = handle
+    if isinstance(handle, str):
+        clean = handle.strip().lstrip("~").lower()
+        if clean:
+            state["handle"] = clean
     state.pop("needs_login", None)
     write_json(STATE_FILE, state)
 
@@ -929,7 +994,7 @@ def sign_in_with(email, password, ask_code=None):
     if not signed_out():
         return None, "RemiDex is already signed in"
     first_time = new_here()
-    site = Site()
+    site = Site(direct=True)
     try:
         handle, _ = site.signed_in_handle(wait=1)
         if not handle:

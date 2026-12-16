@@ -172,4 +172,16 @@ dashboard.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError
 ok(dashboard.mention_search("zzz") == [], "RemiliaNET can't be reached: nobody listed, no error")
 dashboard.urllib.request.urlopen = real_open
 ok(get("/api/mention?q=a%20b") == 404 and get("/api/mention?q=" + "x" * 25) == 404, "only what a handle can be is looked up")
+
+# ---- Batch 3: malformed queue items purged by send_chat and Site.chat_send status 0 -> ok: None
+from remidex import browser as _browser_mod, chat as _chat_mod  # noqa: E402
+pb.write_json(pb.CHAT_OUT_FILE, {"queue": ["bad-entry", {"text": "no-id"}]})
+ok(not _chat_mod.chat_waiting(), "chat_waiting ignores malformed queue entries")
+pb.send_chat(ChatSite(), {"handle": "me"})
+ok(pb.read_json(pb.CHAT_OUT_FILE).get("queue") == [], "send_chat purges malformed queue items")
+zero_site = _browser_mod.Site.__new__(_browser_mod.Site)
+zero_site.api = lambda m, p, b=None: (0, {"error": "companion_timeout"})
+zero_ans = zero_site.chat_send(1, "submit", {"text": "hi"}, {})
+ok(zero_ans["ok"] is None and "companion_timeout" in zero_ans["error"],
+   f"Site.chat_send treats HTTP 0 as uncertain (ok=None) instead of definitive failure ({zero_ans})")
 ok.done()
