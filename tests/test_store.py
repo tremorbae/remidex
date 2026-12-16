@@ -139,6 +139,31 @@ before_total = store.totals()["viewed_you"]
 store.record_views([("active_view", 5, day0), ("old_0", 1, day0)])
 ok(store.totals()["viewed_you"] == before_total,
    f"record_views does not evict active ids and double-count ({store.totals()['viewed_you']} == {before_total})")
+
+split_db = tmp / "split_kinds.db"
+store.DB_FILE = split_db
+poke_notes = [(f"poke {i}", 4, day0) for i in range(300)]
+store.record_views(poke_notes, "pokes_received")
+poke_total = store.totals()["pokes_received"]
+store.record_views([(f"view{i}", 1, day0) for i in range(2001)])
+store.record_views(poke_notes, "pokes_received")
+ok(poke_total == 1200 and store.totals()["pokes_received"] == poke_total,
+   f"filling the view table does not count the same pokes again ({poke_total} -> {store.totals()['pokes_received']})")
+
+legacy = tmp / "legacy_views.db"
+import sqlite3  # noqa: E402
+conn = sqlite3.connect(legacy)
+conn.execute("CREATE TABLE views_seen (id TEXT PRIMARY KEY, count INTEGER NOT NULL)")
+conn.execute("INSERT INTO views_seen(id, count) VALUES ('poke 9', 4)")
+conn.commit()
+conn.close()
+store.DB_FILE = legacy
+store.record_views([("poke 9", 4, day0)], "pokes_received")
+legacy_db = store.connect(legacy)
+legacy_kind = legacy_db.execute("SELECT kind, count FROM views_seen WHERE id = 'poke 9'").fetchone()
+legacy_db.close()
+ok(legacy_kind == ("pokes_received", 4) and store.totals()["pokes_received"] == 0,
+   f"an old views table gains a kind and is not counted a second time ({legacy_kind}, {store.totals()['pokes_received']})")
 db_corrupt = store.connect(views_cap_db)
 store.set_meta(db_corrupt, "streak", "corrupt")
 db_corrupt.close()

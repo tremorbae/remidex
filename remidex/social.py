@@ -1,6 +1,7 @@
 """Pokes, friend requests, the activity feed, and looking at profiles."""
 
 import collections
+import hashlib
 import http.client
 import json
 import random
@@ -31,6 +32,7 @@ from remidex.core import (
     log,
     parse_user,
     read_json,
+    save_state,
     today,
     user_handle,
     write_json,
@@ -311,7 +313,7 @@ def accept_requests(site, state):
     status, body = call("GET", "/api/profile/friends/incoming?page=1&limit=50")
     if status == 429:
         log("Friends: rate limited while checking incoming friend requests; trying again later.")
-        write_json(STATE_FILE, state)
+        save_state(state)
         return
     if status != 200 or not isinstance(body, dict):
         return
@@ -336,7 +338,7 @@ def accept_requests(site, state):
         else:
             log(f"~{handle} (other): couldn't accept their friend request ({http_error(status, answer)}).")
         site.wait(DELAY)
-    write_json(STATE_FILE, state)
+    save_state(state)
 
 
 def befriend(site, handle, state, looked=None):
@@ -408,10 +410,10 @@ def poke_next(site, state, settings):
         except RuntimeError as e:
             log(f"Friends: {e}; trying again in a few minutes.")
             state["friends_fetched_at"] = time.time() - FRIENDS_REFRESH + 180
-            write_json(STATE_FILE, state)
+            save_state(state)
             if not friends and not read_json(EVERYONE_FILE).get("known"):
                 return None
-    write_json(STATE_FILE, state)
+    save_state(state)
 
     counts = today(state)
 
@@ -437,7 +439,7 @@ def poke_next(site, state, settings):
         poked_at = time.time()
         result = poke(site, target, next_poke_at)
         state["failures_in_a_row"] = state.get("failures_in_a_row", 0) + 1 if result == "failed" else 0
-        write_json(STATE_FILE, state)
+        save_state(state)
         if result != "cooldown":
             kind = "friend" if target.lower() in friends_lower else "other"
             if result == "poked":
@@ -445,7 +447,7 @@ def poke_next(site, state, settings):
                 if kind == "other" and settings["friend_requests"]:
                     result += "; " + ask_friend(site, target, state, counts)
                 else:
-                    write_json(STATE_FILE, state)
+                    save_state(state)
                     remember_picture(site, target)
             log(f"~{target} ({kind}): {result}. Today: {counts['pokes']} pokes, {counts['friend_requests']} friend requests. "
                 f"Still due: {len(due(friends))} friends, {len(due(others))} others.")
@@ -459,7 +461,7 @@ def ask_friend(site, handle, state, counts):
     looked = look_up(site, handle)
     outcome = befriend(site, handle, state, looked)
     counts["friend_requests"] += outcome == "friend request sent"
-    write_json(STATE_FILE, state)
+    save_state(state)
     remember_picture(site, handle, looked)
     return outcome
 
@@ -480,7 +482,7 @@ def ask_next(site, state, others_due, counts):
     outcome = ask_friend(site, target, state, counts)
     if outcome.startswith(("couldn't check friendship", "couldn't accept")) or any(code in outcome for code in ("HTTP 429", "HTTP 0", "cf_challenge")):
         asked.pop(target, None)
-        write_json(STATE_FILE, state)
+        save_state(state)
     log(f"~{target} (other): {outcome} (pokes are on manual). Today: {counts['pokes']} pokes, {counts['friend_requests']} friend requests.")
     return now
 
@@ -495,6 +497,25 @@ def feed_handles(event):
     elif isinstance(event, list):
         for value in event:
             yield from feed_handles(value)
+
+
+def _trim_known(known, crawled, friends, limit=MAX_EVERYONE):
+    """Caps who is remembered. Friends stay, then lists already read, then a stable mix of the rest (not the end of the alphabet)."""
+    if len(known) <= limit:
+        return set(known)
+
+    def rank(handle):
+        return hashlib.sha256(handle.encode()).digest()
+
+    friends = {h for h in friends if h in known}
+    if len(friends) > limit:
+        return set(sorted(friends, key=rank)[:limit])
+    keep = set(friends)
+    crawled_extra = sorted((h for h in crawled if h in known and h not in keep), key=rank)
+    keep.update(crawled_extra[:limit - len(keep)])
+    rest = sorted((h for h in known if h not in keep), key=rank)
+    keep.update(rest[:limit - len(keep)])
+    return keep
 
 
 def discover(site, state):
@@ -519,7 +540,7 @@ def discover(site, state):
                 _DISCOVER_UNTIL["at"] = time.time() + 300
                 known.discard(me)
                 if len(known) > MAX_EVERYONE:
-                    known = set(sorted(known)[-MAX_EVERYONE:])
+                    known = _trim_known(known, crawled, friends_lower)
                 crawled &= known
                 write_json(EVERYONE_FILE, {"known": sorted(known), "crawled": sorted(crawled)})
                 log("Discover: rate limited (HTTP 429); trying again in 5 minutes.")
@@ -533,7 +554,7 @@ def discover(site, state):
         crawled.add(handle)
     known.discard(me)
     if len(known) > MAX_EVERYONE:
-        known = set(sorted(known)[-MAX_EVERYONE:])
+        known = _trim_known(known, crawled, friends_lower)
     crawled &= known
     write_json(EVERYONE_FILE, {"known": sorted(known), "crawled": sorted(crawled)})
     return known
@@ -559,10 +580,11 @@ def news_files():
         return dict(_PEOPLE["files"])
 
 
-def share_feed(events, now, recent):
+def share_feed(events, now, recent, fanout=True):
     """What one message from the activity feed means: who it shows (lately active, for profile views and finding people),
     RemiliaNET's newest activity for the dashboards (recent: the newest events), and news for each person it's about
-    (not what they did themselves), for their bot to look at right away and their dashboard to show."""
+    (not what they did themselves), for their bot to look at right away and their dashboard to show.
+    fanout False keeps the shared activity list and does not write anyone's own feed."""
     with _SHARE_LOCK:
         deduped = []
         for e in events:
@@ -578,6 +600,8 @@ def share_feed(events, now, recent):
             return
         recent.extend({**e, "seen_at": now} for e in deduped)
         write_json(REMILIA_FEED_FILE, {"events": list(recent), "at": now})
+    if not fanout:
+        return
     try:
         store.feed_touch(set(feed_handles(deduped)))
     except sqlite3.Error as e:

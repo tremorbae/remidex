@@ -4,7 +4,7 @@ then a click on its card on the dashboard has the bot do it once, straight away 
 import random
 import time
 
-from remidex.core import APP_DIR, BEETLE_RETRY, DELAY, GAME_FILE, STATE_FILE, editing, http_error, log, read_json, write_json
+from remidex.core import APP_DIR, BEETLE_RETRY, DELAY, GAME_FILE, STATE_FILE, editing, http_error, log, read_json, save_state, write_json
 from remidex.state import note_level, save_game
 
 
@@ -104,7 +104,7 @@ def play_beetleboy(site, state, settings):
     if status != 200 or not isinstance(game, dict):
         log(f"BeetleBoy: couldn't load the game (HTTP {status}).")
         state["beetle_check_at"] = time.time() + BEETLE_RETRY
-        write_json(STATE_FILE, state)
+        save_state(state)
         return
     cards = None
     if not read_json(GAME_FILE).get("cards"):
@@ -125,7 +125,7 @@ def play_beetleboy(site, state, settings):
         else:
             retry_at.pop(action, None)
             state["craft_check_at"] = 0  # new items: see what they make now, not at the next craft check
-        write_json(STATE_FILE, state)
+        save_state(state)
         site.wait(DELAY)
 
     for _ in range(HUNTS_PER_CYCLE):
@@ -137,12 +137,12 @@ def play_beetleboy(site, state, settings):
             log(f"BeetleBoy: hunt refused ({error}); trying again in {BEETLE_RETRY // 60} minutes.")
             break
         state["craft_check_at"] = 0
-        write_json(STATE_FILE, state)
+        save_state(state)
         if hunts_left(game):
             site.wait(random.uniform(*HUNT_GAP))
 
     state["beetle_check_at"] = time.time() + next_beetle_check(game, retry_at, enabled)
-    write_json(STATE_FILE, state)
+    save_state(state)
     save_game(game)
 
 
@@ -182,7 +182,7 @@ def claim_now(site, state):
                 state["craft_check_at"] = 0  # new items: see what they make now, not at the next craft check
             site.wait(DELAY)
         save_game(game)
-        write_json(STATE_FILE, state)
+        save_state(state)
     with editing(CLAIM_FILE):
         claims = read_json(CLAIM_FILE)
         for action, asked_at in asked.items():

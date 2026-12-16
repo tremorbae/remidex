@@ -178,6 +178,7 @@ def fake_round(state, settings):
         raise RuntimeError("couldn't check the sign-in (HTTP 0)")
 
 
+real_chrome = loop.chrome_session
 support.patch(chrome_session=fake_round)
 while len(rounds) < 6:
     if loop.round_wanted(tmp):
@@ -212,6 +213,39 @@ fail_state = {"failures_in_a_row": loop.STOP_AFTER_FAILURES, "next_poke_at": {}}
 did_stop = loop.schedule_next(fail_state, {"layer3": False, "gap": (4, 10), "rest": (30, 60)}, clock["t"])
 ok(did_stop is True and fail_state["next_slot_at"] >= clock["t"] + 180,
    f"schedule_next honors STOP_AFTER_FAILURES backoff when layer3 is False ({did_stop}, {fail_state['next_slot_at'] - clock['t']:.0f}s)")
+
+base = {"handle": "me", "next_slot_at": clock["t"] + 1000, "rest_until": clock["t"] + 5000, "craft_check_at": clock["t"] + 800}
+real_write_json(paths["STATE_FILE"], base)
+round_state = json.loads(json.dumps(base))
+loop.bind_state(round_state)
+with pb.editing(paths["STATE_FILE"]):
+    disk = pb.read_json(paths["STATE_FILE"])
+    disk["next_slot_at"] = clock["t"] + 10
+    disk.pop("rest_until", None)
+    disk["craft_check_at"] = 0
+    real_write_json(paths["STATE_FILE"], disk)
+round_state["next_slot_at"] = clock["t"] + 9000
+round_state["rest_until"] = clock["t"] + 9000
+round_state["craft_check_at"] = clock["t"] + 4000
+round_state["failures_in_a_row"] = 1
+loop.save_state(round_state)
+saved = pb.read_json(paths["STATE_FILE"])
+ok(saved.get("next_slot_at") == clock["t"] + 10 and "rest_until" not in saved and saved.get("craft_check_at") == 0
+   and saved.get("failures_in_a_row") == 1 and round_state.get("next_slot_at") == clock["t"] + 10,
+   "a round save keeps the dashboard's sooner timers")
+loop.unbind_state(round_state)
+
+settings_module._SETTINGS["key"] = None
+pb.write_json(paths["OVERRIDES_FILE"], {})
+held = {"handle": "me", "next_slot_at": clock["t"] + 10000, "rest_until": clock["t"] + 10000,
+        "beetle_check_at": clock["t"] + 10000, "craft_check_at": clock["t"] + 10000,
+        "views_check_at": clock["t"] + 10000, "accept_check_at": clock["t"] + 10000}
+slot, rest = held["next_slot_at"], held["rest_until"]
+real_chrome(held, {"layer3": False, "pokes": True, "friend_requests": False, "view_profiles": True,
+                    "always_on": False, "gap": (4, 10), "rest": (30, 60), "batch": 0,
+                    "beetleboy": {}, "junk_cubes": False, "tin_hammer": False})
+ok(held.get("next_slot_at") == slot and held.get("rest_until") == rest,
+   f"starting a round does not pull a far poke slot forward ({held.get('next_slot_at')}, {held.get('rest_until')})")
 settings_module.LAYER_3 = True
 
 paths["LOOKING_FILE"].unlink(missing_ok=True)

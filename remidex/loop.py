@@ -18,10 +18,13 @@ from remidex.core import (
     OVERRIDES_FILE,
     STATE_FILE,
     _HEALTH,
+    bind_state,
     changed,
+    unbind_state,
     editing,
     log,
     read_json,
+    save_state,
     someone_looking,
     stamp,
     write_json,
@@ -127,7 +130,7 @@ def sync_game(site, state):
     craft_inputs = lambda g: (g.get("inventory") or {}, g.get("hammers") or [], bool(g.get("crafting_slot3_unlocked")))  # noqa: E731
     if craft_inputs(game) != craft_inputs(prev):
         state["craft_check_at"] = 0  # the bag or hammers changed: see what that makes possible now
-        write_json(STATE_FILE, state)
+        save_state(state)
     without_timers = lambda g: {k: v for k, v in g.items() if k != "cooldowns"}  # noqa: E731  (they count down on their own)
     if without_timers(game) == without_timers(saved.get("game") or {}) and cards == saved.get("cards"):
         return  # nothing's changed: nothing to save, and nothing for the dashboard to redraw
@@ -162,7 +165,7 @@ def schedule_next(state, settings, poked_at, last=False):
     if not settings.get("layer3"):
         if poked_at is not None and not last:
             state["next_slot_at"] = poked_at + random.uniform(*settings["gap"])
-            write_json(STATE_FILE, state)
+            save_state(state)
             return False
         now = time.time()
         next_times = [t for t in (state.get("next_poke_at") or {}).values() if isinstance(t, (int, float)) and not isinstance(t, bool) and t > now]
@@ -171,21 +174,22 @@ def schedule_next(state, settings, poked_at, last=False):
         else:
             earliest = min(next_times) if next_times else now + 60
             state["next_slot_at"] = max(now + 15, min(earliest, now + 300))
-        write_json(STATE_FILE, state)
+        save_state(state)
         return True
     last = last or poked_at is None
     rest = settings["rest"][0] if last else random.uniform(*settings["gap"])
     state["next_slot_at"] = (poked_at or time.time()) + rest
-    write_json(STATE_FILE, state)
+    save_state(state)
     return last
 
 
 def pause_for_login(error):
-    """Pauses the bot until a new sign-in clears it."""
-    state = read_json(STATE_FILE)
-    if not state.get("needs_login"):
-        state["needs_login"] = True
-        write_json(STATE_FILE, state)
+    """Pauses the bot until a new sign-in clears it. Sets only needs_login, so the rest of the round's state stays put."""
+    with editing(STATE_FILE):
+        state = read_json(STATE_FILE)
+        if not state.get("needs_login"):
+            state["needs_login"] = True
+            write_json(STATE_FILE, state)
     log(f"Paused: {error}. {LOGIN_HELP}")
 
 
@@ -218,10 +222,6 @@ def chrome_session(state, settings):
             claim_now(site, state)
         if chat_waiting():
             send_chat(site, state)
-        if not settings.get("layer3") and (state.get("next_slot_at") or 0) > time.time() + 300:
-            state["next_slot_at"] = time.time()
-            state.pop("rest_until", None)
-            write_json(STATE_FILE, state)
         while True:
             keep_history()
             settings = current_settings()
@@ -342,41 +342,45 @@ def run_round():
     row, after the usual rest. (They're counted in the state: each round is a program of its own.)"""
     _clean_orphaned_chat_files()
     state = read_json(STATE_FILE)
+    bind_state(state)
     try:
-        chrome_session(state, current_settings())
-        state.pop("rounds_failed", None)
-    except NeedsLogin as e:
-        pause_for_login(e)
-        return
-    except Exception as e:  # anything else too: noted, and the next round tries again (not at once, over and over, at the site)
-        state["rounds_failed"] = state.get("rounds_failed", 0) + 1
-        failed = state["rounds_failed"]
+        try:
+            chrome_session(state, current_settings())
+            state.pop("rounds_failed", None)
+        except NeedsLogin as e:
+            pause_for_login(e)
+            return
+        except Exception as e:  # anything else too: noted, and the next round tries again (not at once, over and over, at the site)
+            state["rounds_failed"] = state.get("rounds_failed", 0) + 1
+            failed = state["rounds_failed"]
+            if failed == 1:
+                again = "trying again in a minute"
+            elif not current_settings().get("layer3"):
+                mins = max(1, min(15, round((ERROR_RETRY * (2 ** min(failed - 1, 4))) / 60)))
+                again = f"trying again in {mins} minutes"
+            else:
+                again = "trying again after the usual rest"
+            if isinstance(e, (RuntimeError, OSError)):
+                log(hiccup(e) or f"Error: {e} ({again})")
+            else:
+                log(f"Error: something unexpected ({type(e).__name__}: {e}); {again}.")
+                traceback.print_exc()  # (the details, for working out what happened)
+        failed = state.get("rounds_failed", 0)
         if failed == 1:
-            again = "trying again in a minute"
-        elif not current_settings().get("layer3"):
-            mins = max(1, min(15, round((ERROR_RETRY * (2 ** min(failed - 1, 4))) / 60)))
-            again = f"trying again in {mins} minutes"
+            rest = ERROR_RETRY
+        elif failed >= 2 and not current_settings().get("layer3"):
+            rest = min(900, ERROR_RETRY * (2 ** min(failed - 1, 4)))
+        elif failed >= 2:
+            rest = random.uniform(*current_settings()["rest"])
+        elif someone_looking() or current_settings().get("always_on"):
+            rest = random.uniform(20, 45)  # app is open in browser or 24/7 mode: next round starts in 20-45s
         else:
-            again = "trying again after the usual rest"
-        if isinstance(e, (RuntimeError, OSError)):
-            log(hiccup(e) or f"Error: {e} ({again})")
-        else:
-            log(f"Error: something unexpected ({type(e).__name__}: {e}); {again}.")
-            traceback.print_exc()  # (the details, for working out what happened)
-    failed = state.get("rounds_failed", 0)
-    if failed == 1:
-        rest = ERROR_RETRY
-    elif failed >= 2 and not current_settings().get("layer3"):
-        rest = min(900, ERROR_RETRY * (2 ** min(failed - 1, 4)))
-    elif failed >= 2:
-        rest = random.uniform(*current_settings()["rest"])
-    elif someone_looking() or current_settings().get("always_on"):
-        rest = random.uniform(20, 45)  # app is open in browser or 24/7 mode: next round starts in 20-45s
-    else:
-        rest = random.uniform(*current_settings()["rest"])
-    state["rest_until"] = time.time() + rest
-    write_json(STATE_FILE, state)
-    report(state, current_settings(), "Resting between rounds", chrome=False)
+            rest = random.uniform(*current_settings()["rest"])
+        state["rest_until"] = time.time() + rest
+        save_state(state)
+        report(state, current_settings(), "Resting between rounds", chrome=False)
+    finally:
+        unbind_state(state)
 
 
 def main():

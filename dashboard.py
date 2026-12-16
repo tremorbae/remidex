@@ -954,10 +954,10 @@ def one_of_a_kind_owned(item, bag, slot3):
             or key == bot.KEY and (slot3 or item["count"] > 0))
 
 
-def recommended(bag, slot3, items, fetched_at):
+def recommended(bag, slot3, items, fetched_at, settings=None):
     """One thing worth making in each category, with the craft that starts it or what it's waiting on. Hammers and
     trophies: the next one up. Others: the rarest you haven't found that's a handful of crafts away from what you have,
-    else the nearest. Worked out once per game snapshot."""
+    else the nearest. Worked out once per game snapshot. settings: Auto Tin Hammer and Crafting Beetles, as Auto make uses them."""
     if _recommended["for"] == fetched_at:
         return _recommended["rows"]
     book, catalog = bot.recipe_book()
@@ -976,7 +976,11 @@ def recommended(bag, slot3, items, fetched_at):
                 best = (rank, item, crafts)
         if best:
             _, item, crafts = best
-            plan = bot.Planner(bag, book, catalog, slot3, protect=[item["key"]], hunted=HUNTED)  # the way Auto make would go about it
+            if settings is None:
+                sacrifice, forge = bot.SACRIFICE, True
+            else:
+                sacrifice, forge = bot.sacrifice_kept(settings), bool(settings.get("tin_hammer"))
+            plan = bot.Planner(bag, book, catalog, slot3, protect=[item["key"]], hunted=HUNTED, sacrifice=sacrifice, forge=forge)
             plan.obtain(item["key"], new=True)
             stuck = {spec for s in plan.steps for spec, f in zip(s["items"], s["from"]) if f == "wait"}  # what hunts and claims must bring first
             first = None if stuck else next(plan.ready(), None)
@@ -1468,15 +1472,6 @@ def status(_companion=None):
     now = time.time()
     state = bot.read_json(bot.STATE_FILE)
     settings = bot.load_settings()
-    if not settings.get("layer3") and state.get("handle"):
-        poke_due = state.get("next_slot_at")
-        if bot.is_number(poke_due) and poke_due > now + 300:
-            with bot.editing(bot.STATE_FILE):
-                st = bot.read_json(bot.STATE_FILE)
-                st["next_slot_at"] = now
-                st.pop("rest_until", None)
-                bot.write_json(bot.STATE_FILE, st)
-                state = st
 
     look = bot.read_json(bot.DASH_DIR / "look.json")
     pics = set(os.listdir(bot.PEOPLE_PICS)) if bot.PEOPLE_PICS.is_dir() else set()
@@ -1553,7 +1548,9 @@ def status(_companion=None):
         rows, marks = quests.craftable(book, items, game) if book else ([], set())
         result["game"]["craftable"] = rows
         result["game"]["recommended"] = recommended(bot.usable(bag, settings), slot3, items,
-                                                    (fetched, tuple(settings["locked"]), tuple(settings["hammer_off"]), bot._REMOVED["at"], bot._STATS["at"]))
+                                                    (fetched, tuple(settings["locked"]), tuple(settings["hammer_off"]), bot._REMOVED["at"], bot._STATS["at"],
+                                                     bool(settings.get("tin_hammer")), settings.get("sacrifice")),
+                                                    settings)
         result["recipe_check"] = recipe_check()
         result["recipes_removed"] = len(bot.read_json(bot.REMOVED_FILE).get("recipes") or {})  # the page reloads the book when this changes
         for item in items:

@@ -24,6 +24,7 @@ import hmac
 import http.client
 import http.cookies
 import io
+import ipaddress
 import json
 import os
 import queue
@@ -57,6 +58,44 @@ from remidex.settings import BEETLE_SETTINGS, SOCIAL_SETTINGS  # noqa: E402
 
 PORT = int(os.environ.get("PORT") or 10000)
 HOSTS = {h.strip().lower() for h in (os.environ.get("REMIDEX_HOSTS") or "remidex.xyz,www.remidex.xyz,remidex.onrender.com").split(",") if h.strip()}
+# Cloudflare's published edges (https://www.cloudflare.com/ips-v4 and ips-v6), snapshotted 2026-12-15. A direct request
+# to the origin can send CF-Connecting-IP itself; that header counts only when the TCP peer is one of these.
+_CF_CIDRS = (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+)
+_CF_NETS = tuple(ipaddress.ip_network(cidr) for cidr in _CF_CIDRS)
+
+
+def _parse_ip(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        ip = ipaddress.ip_address(value.strip().strip("[]"))
+    except ValueError:
+        return None
+    # IPv4 has no ipv4_mapped; an IPv4-mapped IPv6 address (::ffff:a.b.c.d) unwraps to the IPv4.
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def _cloudflare_ip(value):
+    ip = _parse_ip(value)
+    if ip is None:
+        return False
+    return any(ip.version == net.version and ip in net for net in _CF_NETS)
+
+
+def client_ip(peer, forwarded, connecting):
+    """The client a request came from. CF-Connecting-IP is the visitor only when the peer that delivered it is Cloudflare.
+    Otherwise the last X-Forwarded-For hop (the peer the host saw) wins, and a client-supplied Cloudflare header is ignored."""
+    hops = [hop.strip() for hop in (forwarded or "").split(",") if hop.strip()]
+    seen = hops[-1] if hops else (peer or "")
+    connecting = (connecting or "").strip()
+    if connecting and _cloudflare_ip(seen):
+        return connecting
+    return seen
 SIGNING_IN_DIR = DATA / "signing-in"  # each sign-in's own folder, until it has worked
 SESSIONS_FILE = DATA / "sessions.json"  # RemiDex's sign-ins: {hash of the cookie's token: {"handle", "at", "seen"}}
 INVITES_FILE = DATA / "invites.json"  # RemiDex's invited handles and codes: {handle: {"code": str or None}}
@@ -82,6 +121,8 @@ _invites_disk_lock = threading.Lock()
 _invites_epoch = 0
 _invite_checks = {}  # address -> [timestamps]
 _invite_checks_lock = threading.Lock()
+INVITE_CHECK_WINDOW = 300  # seconds of invite checks kept per address
+_setup_claims = set()  # handles whose first password is being chosen, so a second claim does not also get a session
 INVITES = set()  # the invite cache (env + Neon); mutated in place
 INVITE_DETAILS = {}  # handle -> {"code": str or None, "claimed": bool}
 INVITE_CODES = {}  # code.upper() -> handle.lower()
@@ -660,24 +701,40 @@ def refresh_invites():
             for h in env_set:
                 INVITE_DETAILS.setdefault(h, {"code": None, "claimed": False})
 
-            # Ensure every admin has an invite code while preserving password_hash
-            for adm in sorted(ADMINS):
-                if adm not in INVITES:
-                    continue
+            # Every admin needs a code. One shared ADMIN_CODE belongs to a single admin and does not replace the others' codes.
+            admins_here = [adm for adm in sorted(ADMINS) if adm in INVITES]
+            owner = None
+            if ADMIN_CODE and admins_here:
+                current = INVITE_CODES.get(ADMIN_CODE)
+                if len(admins_here) == 1:
+                    owner = admins_here[0]
+                elif current in admins_here:
+                    owner = current
+                else:
+                    for adm in admins_here:
+                        if not (INVITE_DETAILS.get(adm) or {}).get("code"):
+                            owner = adm
+                            break
+                    if owner and INVITE_CODES.get(ADMIN_CODE) not in (None, owner):
+                        owner = None
+            alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            for adm in admins_here:
                 curr = INVITE_DETAILS.get(adm) or {}
                 curr_code = curr.get("code")
-                if ADMIN_CODE:
-                    if curr_code != ADMIN_CODE:
-                        if curr_code and INVITE_CODES.get(curr_code.upper()) == adm:
-                            INVITE_CODES.pop(curr_code.upper(), None)
-                        INVITE_DETAILS[adm] = {"code": ADMIN_CODE, "claimed": True, "password_hash": curr.get("password_hash")}
-                        INVITE_CODES[ADMIN_CODE] = adm
-                        new_admin_codes[adm] = ADMIN_CODE
-                elif not curr_code:
-                    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+                if owner and adm == owner and curr_code != ADMIN_CODE:
+                    if curr_code and INVITE_CODES.get(str(curr_code).upper()) == adm:
+                        INVITE_CODES.pop(str(curr_code).upper(), None)
+                    INVITE_DETAILS[adm] = {"code": ADMIN_CODE, "claimed": True, "password_hash": curr.get("password_hash")}
+                    INVITE_CODES[ADMIN_CODE] = adm
+                    new_admin_codes[adm] = ADMIN_CODE
+                elif not curr_code or (ADMIN_CODE and curr_code == ADMIN_CODE and adm != owner):
                     code = f"REMI-{''.join(secrets.choice(alphabet) for _ in range(6))}"
+                    while INVITE_CODES.get(code):
+                        code = f"REMI-{''.join(secrets.choice(alphabet) for _ in range(6))}"
+                    if curr_code and INVITE_CODES.get(str(curr_code).upper()) == adm:
+                        INVITE_CODES.pop(str(curr_code).upper(), None)
                     INVITE_DETAILS[adm] = {"code": code, "claimed": True, "password_hash": curr.get("password_hash")}
-                    INVITE_CODES[code.upper()] = adm
+                    INVITE_CODES[code] = adm
                     new_admin_codes[adm] = code
                     log(f"Website: generated permanent invite code for admin ~{adm} (set REMIDEX_ADMIN_CODE to customize).")
         break
@@ -954,7 +1011,7 @@ class Sessions:
     """RemiDex's own sign-ins: a random token in a cookie, kept here only as a hash, for SESSION_FOR after it was last used."""
 
     def __init__(self, path):
-        self.path, self.lock, self._synced = path, threading.Lock(), {}
+        self.path, self.lock, self._synced, self._dead = path, threading.Lock(), {}, set()
         saved = read_json(path)
         self.known = {k: v for k, v in saved.items() if isinstance(v, dict) and isinstance(v.get("handle"), str)}
 
@@ -1014,22 +1071,27 @@ class Sessions:
 
     @staticmethod
     def _db_delete(keys):
-        if not DATABASE_URL or not keys:
-            return
+        """Deletes these sessions from Neon. True only once that commit has landed (or there is no database)."""
+        if not keys:
+            return True
+        if not DATABASE_URL:
+            return True
         with _db_lock:
             db = db_connect()
             if not db:
-                return
+                return False
             try:
                 with db.cursor() as cur:
                     cur.execute("DELETE FROM sessions WHERE token_hash = ANY(%s)", (list(keys),))
                 db.commit()
+                return True
             except Exception:
                 try:
                     db.rollback()
                 except Exception:
                     pass
                 _reset_db()
+                return False
 
     def sync_all_to_db(self):
         """Persists any unsynced or touched active sessions to Neon (retrying transient DB failures)."""
@@ -1040,38 +1102,59 @@ class Sessions:
             pending = [(k, dict(v)) for k, v in self.known.items()
                        if now - v.get("seen", 0) <= SESSION_FOR and self._synced.get(k) != v.get("seen")]
         for k, entry in pending:
+            with self.lock:
+                if k in self._dead or k not in self.known:
+                    continue
             if self._db_upsert(k, entry):
-                with self.lock:
-                    self._synced[k] = entry["seen"]
+                self._note_upsert(k, entry["seen"])
+
+    def _note_upsert(self, key, seen):
+        """Keeps a Neon write only while that sign-in is still live. A sign-out that won the race is deleted again."""
+        with self.lock:
+            if key in self.known and key not in self._dead:
+                self._synced[key] = seen
+                return
+            self._dead.add(key)
+            self._synced.pop(key, None)
+        if self._db_delete([key]):
+            with self.lock:
+                if key not in self.known:
+                    self._dead.discard(key)
 
     def new(self, handle):
         token = secrets.token_urlsafe(32)
         k = self.key(token)
         entry = {"handle": handle, "at": time.time(), "seen": time.time()}
         with self.lock:
+            self._dead.discard(k)
             self.known[k] = entry
             self.save()
         if self._db_upsert(k, entry):
-            with self.lock:
-                self._synced[k] = entry["seen"]
+            self._note_upsert(k, entry["seen"])
         return token
 
     def who(self, token):
-        """Whose sign-in token is (their handle), or None."""
+        """Whose sign-in token is (their handle), or None. A sign-out stays signed out until its database delete commits."""
         if not token or len(token) > 100:
             return None
         k = self.key(token)
         updated = None
         with self.lock:
+            if k in self._dead:
+                return None
             entry = self.known.get(k)
         if entry is None and DATABASE_URL:
             fetched = self._db_fetch(k)
             if fetched and time.time() - fetched["seen"] <= SESSION_FOR:
                 with self.lock:
+                    if k in self._dead:
+                        return None
                     entry = self.known.setdefault(k, fetched)
                     self._synced[k] = fetched["seen"]
                     self.save()
         with self.lock:
+            if k in self._dead:
+                return None
             entry = self.known.get(k)
             if not entry or time.time() - entry["seen"] > SESSION_FOR:
                 return None
@@ -1080,9 +1163,12 @@ class Sessions:
                 self.save()
                 updated = dict(entry)
             handle = entry["handle"]
-        if updated and self._db_upsert(k, updated):
+        if updated:
             with self.lock:
-                self._synced[k] = updated["seen"]
+                if k in self._dead or k not in self.known:
+                    updated = None
+            if updated and self._db_upsert(k, updated):
+                self._note_upsert(k, updated["seen"])
         return handle
 
     def drop(self, token=None, handle=None):
@@ -1091,21 +1177,26 @@ class Sessions:
             gone = [k for k, v in self.known.items() if (token and k == self.key(token)) or (handle and v["handle"] == handle)]
             for key in gone:
                 del self.known[key]
+                self._dead.add(key)
                 self._synced.pop(key, None)
-            self.save()
-        if gone:
-            self._db_delete(gone)
+            if gone:
+                self.save()
+        if gone and self._db_delete(gone):
+            with self.lock:
+                self._dead.difference_update(gone)
 
     def tidy(self):
         with self.lock:
             old = [k for k, v in self.known.items() if time.time() - v["seen"] > SESSION_FOR]
             for key in old:
                 del self.known[key]
+                self._dead.add(key)
                 self._synced.pop(key, None)
             if old:
                 self.save()
-        if old:
-            self._db_delete(old)
+        if old and self._db_delete(old):
+            with self.lock:
+                self._dead.difference_update(old)
 
 
 class Desk:
@@ -1639,6 +1730,9 @@ def tidy_sign_ins():
         gone = [signins.pop(t) for t in old]
         for address in [a for a, times in list(started_from.items()) if all(time.time() - t > SIGN_INS_PER_ADDRESS[1] for t in times)]:
             started_from.pop(address, None)
+    with _invite_checks_lock:
+        for address in [a for a, times in list(_invite_checks.items()) if not times or all(time.time() - t > INVITE_CHECK_WINDOW for t in times)]:
+            _invite_checks.pop(address, None)
     for run in gone:
         desks.stop(run.home)
         shutil.rmtree(run.home, ignore_errors=True)
@@ -1663,13 +1757,25 @@ def sign_in_page():
     return (ROOT / "signin.html").read_bytes()
 
 
+def _feed_event_ok(event):
+    """A companion feed event the shared list may keep: an id (so it can be deduped), a type, and real handles."""
+    if not isinstance(event, dict):
+        return False
+    eid = event.get("id")
+    if isinstance(eid, bool) or not isinstance(eid, (str, int)):
+        return False
+    if isinstance(eid, str) and (not eid.strip() or len(eid) > 200):
+        return False
+    kind = event.get("type")
+    if not isinstance(kind, str) or not kind.strip() or len(kind) > 64:
+        return False
+    return all(HANDLE.fullmatch(handle) for handle in social.feed_handles(event))
+
+
 _feed_deque = collections.deque(maxlen=social.FEED_SHOWN)
-try:
-    _existing_feed = bot.read_json(social.REMILIA_FEED_FILE).get("events")
-    if isinstance(_existing_feed, list):
-        _feed_deque.extend(e for e in _existing_feed if isinstance(e, dict))
-except Exception:
-    pass
+_existing_feed = read_json(social.REMILIA_FEED_FILE).get("events")
+if isinstance(_existing_feed, list):
+    _feed_deque.extend(e for e in _existing_feed if isinstance(e, dict))
 
 
 def _companion_zip_bytes():
@@ -1703,9 +1809,8 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def address(self):
-        """Where the request came from: the site's proxies say (Cloudflare, then the host's own)."""
-        forwarded = [a.strip() for a in (self.headers.get("X-Forwarded-For") or "").split(",") if a.strip()]
-        return self.headers.get("CF-Connecting-IP") or (forwarded[-1] if forwarded else self.client_address[0])
+        """Where the request came from. See client_ip."""
+        return client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"), self.headers.get("CF-Connecting-IP"))
 
     def session(self):
         """(RemiDex sign-in token, the person's folder), or (None, None)."""
@@ -2080,8 +2185,11 @@ class Handler(BaseHTTPRequestHandler):
                 chosen = target_handle or "guest"
                 if not HANDLE.fullmatch(chosen):
                     return None, "Valid RemiliaNET handle required"
-                if is_admin(chosen) or (USERS_DIR / chosen).exists():
+                if is_admin(chosen) or (USERS_DIR / chosen).exists() or chosen in _setup_claims:
                     return None, "Valid invite code required for this account"
+                if (INVITE_DETAILS.get(chosen) or {}).get("password_hash"):
+                    return None, "Password already set; sign in with your RemiDex password"
+                _setup_claims.add(chosen)
                 return chosen, None
             code_target = INVITE_CODES.get(provided_code) if provided_code else None
             if not code_target:
@@ -2091,12 +2199,18 @@ class Handler(BaseHTTPRequestHandler):
             if not HANDLE.fullmatch(chosen):
                 return None, "Valid RemiliaNET handle required"
             if code_target == chosen:
+                if info.get("password_hash"):
+                    return None, "Password already set; sign in with your RemiDex password"
+                if chosen in _setup_claims:
+                    return None, "Valid invite code required for this account"
                 _invites_epoch += 1
                 INVITE_DETAILS[chosen]["claimed"] = True
+                _setup_claims.add(chosen)
                 save_disk = True
             else:
                 if (is_admin(code_target) or info.get("claimed") or (USERS_DIR / code_target).exists()
-                        or is_admin(chosen) or chosen in INVITES or (USERS_DIR / chosen).exists()):
+                        or is_admin(chosen) or chosen in INVITES or (USERS_DIR / chosen).exists()
+                        or chosen in _setup_claims or (INVITE_DETAILS.get(chosen) or {}).get("password_hash")):
                     return None, "Valid invite code required for this account"
                 keep_placeholder = code_target in env_invites()
                 _invites_epoch += 1
@@ -2109,6 +2223,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     INVITES.discard(code_target)
                     INVITE_DETAILS.pop(code_target, None)
+                _setup_claims.add(chosen)
                 save_disk = True
                 db_claim = (chosen, code_target, provided_code, keep_placeholder)
         if save_disk:
@@ -2185,9 +2300,13 @@ class Handler(BaseHTTPRequestHandler):
             chosen, err = self._claim_invite_for(target_handle, provided_code)
             if err:
                 return self.answer_json({"signed_in": False, "error": err}, status=403)
-            if _stored_password_hash(chosen):
-                return self.answer_json({"signed_in": False, "error": "Password already set; sign in with your RemiDex password"}, status=403)
-            return self._finish_password_login(chosen, new_pw=password)
+            try:
+                if _stored_password_hash(chosen):
+                    return self.answer_json({"signed_in": False, "error": "Password already set; sign in with your RemiDex password"}, status=403)
+                return self._finish_password_login(chosen, new_pw=password)
+            finally:
+                with _invites_lock:
+                    _setup_claims.discard(chosen)
 
         if target_handle and invited(target_handle):
             return self.answer_json({"signed_in": False, "error": "First time? Enter your invite code to set a RemiDex password"}, status=403)
@@ -2272,9 +2391,9 @@ class Handler(BaseHTTPRequestHandler):
             relay_hub.hello(home.name, asked)
             return self.answer_json({"ok": True, "status": relay_hub.status(home.name)})
         if path == "/api/companion/feed":
-            events = [e for e in (asked.get("events") or []) if isinstance(e, dict)][:100]
+            events = [e for e in (asked.get("events") or []) if _feed_event_ok(e)][:100]
             if events:
-                social.share_feed(events, time.time(), _feed_deque)
+                social.share_feed(events, time.time(), _feed_deque, fanout=False)
             return self.answer_json({"ok": True, "count": len(events)})
         return self.answer(404, b"Not found")
 
@@ -2283,7 +2402,7 @@ class Handler(BaseHTTPRequestHandler):
         address = self.address()
         now = time.time()
         with _invite_checks_lock:
-            recent = [t for t in _invite_checks.get(address, []) if now - t < 300]
+            recent = [t for t in _invite_checks.get(address, []) if now - t < INVITE_CHECK_WINDOW]
             if len(recent) >= 30:
                 return self.answer_json({"invited": False, "error": "Too many invite checks. Try again in a few minutes"}, status=429)
             _invite_checks[address] = recent + [now]

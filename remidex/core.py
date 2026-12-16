@@ -1,6 +1,7 @@
 """Paths, timings and constants, plus the small helpers every other part uses: log, read_json, write_json."""
 
 import contextlib
+import copy
 import fcntl
 import json
 import os
@@ -123,6 +124,88 @@ def editing(path):
     with open(path.with_name(f"{path.name}.lock"), "a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # (let go when the file closes)
         yield
+
+
+# A dict cannot be weak-referenced. The id is dropped in unbind_state when the round ends, so a later dict that
+# reuses it is not merged against a dead round.
+_STATE_BASELINES = {}
+_SOONER_KEYS = ("next_slot_at", "craft_check_at", "rest_until")  # a dashboard edit of these keeps the sooner time
+
+
+def bind_state(state):
+    """Snapshots state so save_state can tell what this round changed from what the dashboard changed."""
+    if isinstance(state, dict):
+        _STATE_BASELINES[id(state)] = copy.deepcopy(state)
+
+
+def unbind_state(state):
+    """Forgets a round's snapshot once that round is finished."""
+    if isinstance(state, dict):
+        _STATE_BASELINES.pop(id(state), None)
+
+
+def _key_same(a, b, key):
+    if (key in a) != (key in b):
+        return False
+    return a.get(key) == b.get(key)
+
+
+def _time_value(value):
+    """A timer as a number. Booleans are not times."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _keep_sooner(merged, key, round_value, disk):
+    """Both sides changed a timer: keep the sooner one. A missing time means wake now."""
+    round_t = _time_value(round_value)
+    disk_t = _time_value(disk.get(key)) if key in disk else None
+    round_n = 0 if round_t is None else round_t
+    disk_n = 0 if disk_t is None else disk_t
+    if round_t is not None and round_n <= disk_n:
+        merged[key] = round_t
+    elif disk_t is not None:
+        merged[key] = disk[key]
+    else:
+        merged.pop(key, None)
+
+
+def _merge_state(baseline, state, disk):
+    """The file, plus keys this round changed, minus keys it removed while the file still had the old value."""
+    merged = dict(disk)
+    for key, value in state.items():
+        if _key_same(baseline, state, key):
+            continue
+        if key in _SOONER_KEYS and not _key_same(baseline, disk, key):
+            _keep_sooner(merged, key, value, disk)
+        else:
+            merged[key] = copy.deepcopy(value)
+    for key in baseline:
+        if key not in state and _key_same(baseline, disk, key):
+            merged.pop(key, None)
+    return merged
+
+
+def save_state(state):
+    """Writes this round's state.json without wiping edits the dashboard saved meanwhile.
+
+    Without bind_state the whole dict is written under the same lock (nothing is treated as changed from an empty snapshot).
+    """
+    if not isinstance(state, dict):
+        return
+    key = id(state)
+    baseline = _STATE_BASELINES.get(key)
+    with editing(STATE_FILE):
+        if baseline is None:
+            write_json(STATE_FILE, state)
+            return
+        merged = _merge_state(baseline, state, read_json(STATE_FILE))
+        write_json(STATE_FILE, merged)
+    snapshot = copy.deepcopy(merged)
+    _STATE_BASELINES[key] = snapshot
+    state.clear()
+    state.update(copy.deepcopy(snapshot))
 
 
 LOOKING_FILE = APP_DIR / "dashboard_open.json"  # the dashboard writes this while it's open: someone has the app open

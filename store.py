@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, pokes INTEGER NOT NULL D
   hammers_broken INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS viewed (handle TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS feed_seen (handle TEXT PRIMARY KEY, at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS views_seen (id TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS views_seen (id TEXT PRIMARY KEY, count INTEGER NOT NULL, kind TEXT);
 CREATE TABLE IF NOT EXISTS cheeseman (stamp TEXT NOT NULL, line TEXT NOT NULL, PRIMARY KEY (stamp, line));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -49,6 +49,23 @@ SMASH_FAILED = re.compile(r"^BeetleCraft: Smash failed: (a|\d+) Green Beetles? l
 _ready = set()
 _ready_lock = threading.Lock()
 _trim_lock = threading.Lock()
+
+
+def _view_kind(note_id):
+    """Which counter a views_seen id belongs to. Older rows stored pokes as 'poke {id}'."""
+    return "pokes_received" if str(note_id).startswith("poke ") else "viewed_you"
+
+
+def _ensure_views_kind(db):
+    """Adds views_seen.kind on databases created before counts were pruned per counter."""
+    cols = {row[1] for row in db.execute("PRAGMA table_info(views_seen)")}
+    if not cols:
+        return
+    if "kind" not in cols:
+        db.execute("ALTER TABLE views_seen ADD COLUMN kind TEXT")
+    if db.execute("SELECT 1 FROM views_seen WHERE kind IS NULL LIMIT 1").fetchone():
+        db.execute("UPDATE views_seen SET kind = 'pokes_received' WHERE kind IS NULL AND id LIKE 'poke %'")
+        db.execute("UPDATE views_seen SET kind = 'viewed_you' WHERE kind IS NULL AND id NOT LIKE 'poke %'")
 
 
 def connect(path=None):
@@ -65,6 +82,7 @@ def connect(path=None):
                     db.execute("PRAGMA journal_mode=WAL")  # the bot and the dashboard can use it at the same time
                     db.executescript(SCHEMA)
                 db.execute("PRAGMA synchronous=NORMAL")
+                _ensure_views_kind(db)
                 break
             except sqlite3.OperationalError:
                 if attempt == 7:
@@ -298,14 +316,15 @@ def record_views(notes, column="viewed_you"):
                 day = today if row else time.strftime("%Y-%m-%d", time.localtime(at or time.time()))
                 db.execute("INSERT OR IGNORE INTO daily(day) VALUES (?)", (day,))
                 db.execute(f"UPDATE daily SET {column} = {column} + ? WHERE day = ?", (count - (row[0] if row else 0), day))
-                db.execute("INSERT OR REPLACE INTO views_seen(id, count) VALUES (?, ?)", (note_id, count))
+                db.execute("INSERT OR REPLACE INTO views_seen(id, count, kind) VALUES (?, ?, ?)", (note_id, count, column))
         if active_ids:
             db.execute("CREATE TEMP TABLE IF NOT EXISTS _active_views(id TEXT PRIMARY KEY)")
             db.execute("DELETE FROM _active_views")
             db.executemany("INSERT OR IGNORE INTO _active_views(id) VALUES (?)", active_ids)
             db.execute(
-                "DELETE FROM views_seen WHERE id NOT IN (SELECT id FROM _active_views) "
-                "AND rowid IN (SELECT rowid FROM views_seen ORDER BY rowid DESC LIMIT -1 OFFSET 2000)"
+                "DELETE FROM views_seen WHERE kind = ? AND id NOT IN (SELECT id FROM _active_views) "
+                "AND rowid IN (SELECT rowid FROM views_seen WHERE kind = ? ORDER BY rowid DESC LIMIT -1 OFFSET 2000)",
+                (column, column),
             )
         db.execute("COMMIT")
     except sqlite3.Error:
@@ -441,8 +460,9 @@ def import_snapshot(data, path=None):
                     continue
                 nid, cnt = entry.get("id"), entry.get("count")
                 if isinstance(nid, str) and nid and type(cnt) is int and 0 <= cnt < 2 ** 63:
-                    db.execute("INSERT INTO views_seen(id, count) VALUES (?, ?) "
-                               "ON CONFLICT(id) DO UPDATE SET count = MAX(views_seen.count, excluded.count)", (nid, cnt))
+                    db.execute("INSERT INTO views_seen(id, count, kind) VALUES (?, ?, ?) "
+                               "ON CONFLICT(id) DO UPDATE SET count = MAX(views_seen.count, excluded.count), "
+                               "kind = COALESCE(views_seen.kind, excluded.kind)", (nid, cnt, _view_kind(nid)))
         db.execute("COMMIT")
     except sqlite3.Error:
         if db.in_transaction:

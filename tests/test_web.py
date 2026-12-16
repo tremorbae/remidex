@@ -34,7 +34,8 @@ SITE = "https://remidex.test"
 def ask(path, body=None, cookie=None, host="remidex.test", origin=SITE, address="203.0.113.7", stream=False):
     """One request to the website, as a browser at address sends it through the site's proxies: (status, headers, body)."""
     connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
-    headers = {"Host": host, "X-Forwarded-Proto": "https", "CF-Connecting-IP": address, **({"Cookie": cookie} if cookie else {})}
+    headers = {"Host": host, "X-Forwarded-Proto": "https", "X-Forwarded-For": address, "CF-Connecting-IP": "203.0.113.9",
+               **({"Cookie": cookie} if cookie else {})}
     if body is not None:
         headers.update({"Content-Type": "application/json", **({"Origin": origin} if origin else {})})
     connection.request("GET" if body is None else "POST", path, body=None if body is None else json.dumps(body).encode(), headers=headers)
@@ -55,6 +56,15 @@ def set_cookies(headers):
         found[name.strip()] = (value, rest)
     return found
 
+
+ok(web.client_ip("198.51.100.8", "10.1.1.1, 198.51.100.8", "203.0.113.9") == "198.51.100.8",
+   "a direct request cannot choose its address with a Cloudflare header")
+ok(web.client_ip("127.0.0.1", "203.0.113.7", "198.51.100.99") == "203.0.113.7",
+   "the last forwarded hop is the client when that hop is not Cloudflare")
+ok(web.client_ip("10.0.0.4", "10.0.0.1, 104.16.1.2", "203.0.113.50") == "203.0.113.50",
+   "Cloudflare's connecting IP is the client when the peer is Cloudflare")
+ok(web.client_ip("::1", "2606:4700::1", "2001:db8::5") == "2001:db8::5",
+   "a Cloudflare IPv6 peer uses the connecting IP too")
 
 # ---- anyone: the sign-in page, and nothing else
 ok(ask("/healthz", host="anything")[0] == 200, "the host's health check is answered, whatever name it uses")
@@ -243,6 +253,36 @@ status, headers, _ = ask("/api/sign-out", {}, cookie=me)
 ok(status == 200 and set_cookies(headers)["remidex"][0] == "" and ask("/api/status", cookie=me)[0] == 401 and home.is_dir(),
    "signing out ends RemiDex's sign-in here; your bot stays")
 ok((home / "cookies.json").exists(), "and so does its RemiliaNET sign-in")
+orig_db_url = web.DATABASE_URL
+orig_upsert = web.Sessions.__dict__["_db_upsert"]
+orig_fetch = web.Sessions.__dict__["_db_fetch"]
+orig_delete = web.Sessions.__dict__["_db_delete"]
+web.DATABASE_URL = "postgres://tombstone"
+web.Sessions._db_upsert = staticmethod(lambda *args, **kwargs: False)
+web.Sessions._db_delete = staticmethod(lambda keys: False)
+
+def _fetch_during_sign_out(key):
+    web.sessions._dead.add(key)
+    return {"handle": "tester", "at": time.time(), "seen": time.time()}
+
+web.Sessions._db_fetch = staticmethod(_fetch_during_sign_out)
+try:
+    tomb = web.sessions.new("tester")
+    tomb_key = web.sessions.key(tomb)
+    with web.sessions.lock:
+        web.sessions.known.pop(tomb_key, None)
+    ok(web.sessions.who(tomb) is None and tomb_key not in web.sessions.known,
+       "a sign-in loaded from the database during sign-out is not put back")
+    web.sessions._dead.discard(tomb_key)
+    live = web.sessions.new("tester")
+    live_key = web.sessions.key(live)
+    web.sessions.drop(token=live)
+    ok(live_key in web.sessions._dead and web.sessions.who(live) is None and live_key not in web.sessions.known,
+       "a sign-out whose database delete has not committed stays signed out")
+finally:
+    web.DATABASE_URL = orig_db_url
+    web.Sessions._db_upsert, web.Sessions._db_fetch, web.Sessions._db_delete = orig_upsert, orig_fetch, orig_delete
+    web.sessions._dead.clear()
 # ---- recipe results from before the website (seed/), added to everyone's once, on top of the website's own
 book = recipes.recipe_book()[0]["recipes"]
 tried, gone = recipes.recipe_label(book[10]), recipes.recipe_label(book[11])
@@ -565,6 +605,81 @@ finally:
     web.remove_invite("locked_friend")
     web.remove_invite("codeless_friend")
 
+# One shared admin code belongs to one admin. The others keep a code of their own, and a saved password stays.
+old_admins, old_admin_code = set(web.ADMINS), web.ADMIN_CODE
+try:
+    web.ADMINS = {"alpha_admin", "beta_admin"}
+    web.ADMIN_CODE = "SHARED1"
+    web.add_invite("alpha_admin")
+    web.add_invite("beta_admin")
+    alpha_code = web.generate_invite_code("alpha_admin")
+    with web._invites_lock:
+        web.INVITE_DETAILS["alpha_admin"]["password_hash"] = "pbkdf2_sha256$200000$abcd$ef"
+    web.save_invites_to_disk()
+    web.refresh_invites()
+    alpha_now = web.INVITE_DETAILS["alpha_admin"]
+    beta_now = web.INVITE_DETAILS["beta_admin"]
+    ok(alpha_now.get("code") == alpha_code and alpha_now.get("password_hash", "").startswith("pbkdf2_sha256$")
+       and beta_now.get("code") == "SHARED1" and web.INVITE_CODES.get("SHARED1") == "beta_admin"
+       and web.INVITE_CODES.get(alpha_code) == "alpha_admin",
+       f"a shared admin code is not copied onto every admin ({alpha_now.get('code')}, {beta_now.get('code')})")
+    web.ADMINS = {"solo_admin"}
+    web.ADMIN_CODE = "SOLOCODE"
+    web.add_invite("solo_admin")
+    web.generate_invite_code("solo_admin")
+    web.refresh_invites()
+    ok(web.INVITE_DETAILS["solo_admin"].get("code") == "SOLOCODE" and web.INVITE_CODES.get("SOLOCODE") == "solo_admin",
+       "one admin still gets the configured admin code")
+finally:
+    web.ADMINS = old_admins
+    web.ADMIN_CODE = old_admin_code
+    for gone_admin in ("alpha_admin", "beta_admin", "solo_admin"):
+        web.remove_invite(gone_admin)
+    web.refresh_invites()
+
+def _same_moment(calls):
+    barrier = threading.Barrier(len(calls))
+    found = []
+
+    def run(call):
+        barrier.wait(timeout=5)
+        found.append(call())
+
+    threads = [threading.Thread(target=run, args=(call,)) for call in calls]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    return found
+
+web.add_invite("race_user")
+race_code = web.generate_invite_code("race_user")
+race_results = _same_moment([
+    lambda: ask("/api/sign-in", {"mode": "password", "handle": "race_user", "code": race_code, "password": "password-one"}, address="198.51.100.21")[0],
+    lambda: ask("/api/sign-in", {"mode": "password", "handle": "race_user", "code": race_code, "password": "password-two"}, address="198.51.100.22")[0],
+])
+race_sessions = [entry.get("handle") for entry in web.sessions.known.values()].count("race_user")
+ok(sorted(race_results) == [200, 403] and race_sessions == 1 and "race_user" not in web._setup_claims,
+   f"two first-time setups with one invite code make one session ({race_results}, sessions={race_sessions})")
+web.sessions.drop(handle="race_user")
+web.remove_invite("race_user")
+shutil.rmtree(web.USERS_DIR / "race_user", ignore_errors=True)
+
+web.INVITES.add("*")
+try:
+    open_results = _same_moment([
+        lambda: ask("/api/sign-in", {"mode": "password", "handle": "open_race", "password": "password-open"}, address="198.51.100.23")[0],
+        lambda: ask("/api/sign-in", {"mode": "password", "handle": "open_race", "password": "password-open"}, address="198.51.100.24")[0],
+    ])
+finally:
+    web.INVITES.discard("*")
+open_sessions = [entry.get("handle") for entry in web.sessions.known.values()].count("open_race")
+ok(sorted(open_results) == [200, 403] and open_sessions == 1 and "open_race" not in web._setup_claims,
+   f"two open-invite setups of one new handle make one session ({open_results}, sessions={open_sessions})")
+web.sessions.drop(handle="open_race")
+web.remove_invite("open_race")
+shutil.rmtree(web.USERS_DIR / "open_race", ignore_errors=True)
+
 # 3. ADMINS fallback only promotes the first non-* handle when REMIDEX_ADMINS is unset
 ok(web._parse_handles("owner,friend1,friend2")[:1] == ["owner"], "ADMINS fallback takes only the first handle from REMIDEX_INVITES")
 
@@ -847,6 +962,25 @@ try:
     rot_info = json.loads(ask("/api/companion/token", {}, cookie=pw_cookie)[2])
     tok2 = rot_info.get("token", "")
     ok(tok1 and tok2 and tok1 != tok2, "companion token can be fetched and rotated by signed-in user")
+
+    victim = web.USERS_DIR / "feed_victim"
+    victim.mkdir(exist_ok=True)
+    pb.write_json(victim / "state.json", {"handle": "feed_victim"})
+    pb.write_json(victim / "feed_us.json", {"events": [{"id": "keep"}]})
+    social._PEOPLE["at"] = 0
+    bad_feed = ask_ext("/api/companion/feed", tok2, {"events": [
+        {"type": "poke", "from": {"handle": "attacker"}, "to": {"handle": "feed_victim"}},
+        {"id": True, "type": "poke", "to": {"handle": "feed_victim"}},
+    ]})
+    good_feed = ask_ext("/api/companion/feed", tok2, {"events": [
+        {"id": "n1", "type": "poke", "from": {"handle": "attacker"}, "to": {"handle": "feed_victim"}},
+    ]})
+    victim_news = pb.read_json(victim / "feed_us.json").get("events")
+    shared_news = pb.read_json(social.REMILIA_FEED_FILE).get("events") or []
+    ok(json.loads(bad_feed[2]).get("count") == 0 and json.loads(good_feed[2]).get("count") == 1
+       and victim_news == [{"id": "keep"}] and any(ev.get("id") == "n1" for ev in shared_news),
+       "a companion feed post does not write another person's news, and an event needs an id")
+    shutil.rmtree(victim, ignore_errors=True)
 
     evil_reply = ask_ext("/api/companion/reply", tok2, {"id": "x", "status": 200, "body": "{}"}, origin="https://evil.example")[0]
     bad_tok_reply = ask_ext("/api/companion/reply", tok1, {"id": "x", "status": 200, "body": "{}"})[0]
@@ -1253,6 +1387,61 @@ finally:
     shutil.rmtree(pw_home, ignore_errors=True)
     web.remove_invite("pw_user")
     web.remove_invite("uninit_user")
+
+web._invite_checks["203.0.113.77"] = [time.time() - web.INVITE_CHECK_WINDOW - 5]
+web._invite_checks["203.0.113.78"] = [time.time()]
+web.tidy_sign_ins()
+ok("203.0.113.77" not in web._invite_checks and web._invite_checks.get("203.0.113.78"),
+   "invite checks older than the window are forgotten")
+ok("bot.read_json" not in (support.ROOT / "hosted" / "web.py").read_text(),
+   "saved RemiliaNET activity is loaded with read_json")
+
+known = {f"u{i:04d}" for i in range(6000)}
+friends, crawled = {"u0001", "u5999"}, {"u0002", "u0100"}
+kept = social._trim_known(known, crawled, friends, limit=5000)
+ok(len(kept) == 5000 and friends <= kept and crawled <= kept and kept == social._trim_known(known, crawled, friends, limit=5000),
+   "discovery keeps friends and crawled handles, and the same people next time")
+
+book, catalog = pb.recipe_book()
+recommend_key = next(k for k, v in catalog.items() if v.get("category") == 2 and pb.recipes_for(k, book, catalog)[0])
+recommend_item = {"key": recommend_key, "name": "X", "tier": 1, "count": 0, "discovered": False, "category": 2}
+recommend_bag = pb.Bag({"inventory": {}}, {})
+seen_plans = []
+orig_planner = pb.Planner
+
+class _PlannerSpy(orig_planner):
+    def __init__(self, *args, **kwargs):
+        seen_plans.append((kwargs.get("forge", "missing"), kwargs.get("sacrifice", "missing")))
+        super().__init__(*args, **kwargs)
+
+pb.Planner = _PlannerSpy
+dashboard._recommended["for"] = None
+try:
+    dashboard.recommended(recommend_bag, True, [recommend_item], ("recommend-test",), {"tin_hammer": False, "sacrifice": pb.PURPLE})
+finally:
+    pb.Planner = orig_planner
+    dashboard._recommended["for"] = None
+ok(seen_plans and all(forge is False and sacrifice == pb.PURPLE for forge, sacrifice in seen_plans),
+   f"recommended follows Auto Tin Hammer and Crafting Beetles ({seen_plans[:2]})")
+
+import tempfile  # noqa: E402
+from pathlib import Path  # noqa: E402
+slot_dir = Path(tempfile.mkdtemp())
+slot_state, slot_over, slot_game = slot_dir / "state.json", slot_dir / "overrides.json", slot_dir / "game.json"
+far = time.time() + 10000
+pb.write_json(slot_state, {"handle": "me", "next_slot_at": far, "rest_until": far})
+slot_over.write_text('{"layer3": false}')
+slot_game.write_text("{}")
+old_slot = (core.STATE_FILE, core.OVERRIDES_FILE, core.GAME_FILE)
+support.patch(STATE_FILE=slot_state, OVERRIDES_FILE=slot_over, GAME_FILE=slot_game)
+try:
+    dashboard.status()
+    after_slot = pb.read_json(slot_state)
+    ok(after_slot.get("next_slot_at") == far and after_slot.get("rest_until") == far,
+       "an open dashboard leaves a poke backoff where the bot put it")
+finally:
+    support.patch(STATE_FILE=old_slot[0], OVERRIDES_FILE=old_slot[1], GAME_FILE=old_slot[2])
+    shutil.rmtree(slot_dir, ignore_errors=True)
 
 web.desks.stop_all()
 server.shutdown()

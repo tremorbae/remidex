@@ -18,6 +18,7 @@ from remidex.core import (
     TIN_HAMMER_CRAFT,
     log,
     read_json,
+    save_state,
     stamp,
     write_json,
 )
@@ -224,7 +225,7 @@ def stop_run(state):
     """A run ended by something saved on the dashboard: crafting looks again straight away, with what's picked now."""
     crafting_now("done")
     state["craft_check_at"] = 0
-    write_json(STATE_FILE, state)
+    save_state(state)
 
 
 def _get_json(site, path):
@@ -262,7 +263,7 @@ def beetlecraft(site, state, settings):
     if status != 200 or cards_status != 200 or not isinstance(game, dict) or not isinstance(cards, dict):
         log(f"BeetleCraft: couldn't load the game (HTTP {status}/{cards_status}).")
         state["craft_check_at"] = time.time() + CRAFT_RETRY
-        write_json(STATE_FILE, state)
+        save_state(state)
         return
     save_game(game, cards, outside=True)
     book = recipe_book()[0]
@@ -304,7 +305,7 @@ def beetlecraft(site, state, settings):
                 inv[KEY] = max(0, (inv.get(KEY) or 0) - 1)
                 game = {**game, "crafting_slot3_unlocked": True, "inventory": inv}
             save_game(game, cards)
-            write_json(STATE_FILE, state)
+            save_state(state)
             log("BeetleCraft: unlocked crafting slot 3 with the BeetleBoy Key.")
             crafted += 1
             continue
@@ -369,7 +370,7 @@ def beetlecraft(site, state, settings):
         save_game(game, cards)
         note_make_done(state, settings, Bag(game, cards), book)
         crafted += 1
-        write_json(STATE_FILE, state)
+        save_state(state)
     else:
         next_check = 0  # the run's limit was hit with more to do: carry on next time round
     if shown:
@@ -386,4 +387,4 @@ def beetlecraft(site, state, settings):
     if book and advance_queues(bag, slot3, book):
         next_check = 0  # start on it straight away
     state["craft_check_at"] = time.time() + next_check
-    write_json(STATE_FILE, state)
+    save_state(state)
