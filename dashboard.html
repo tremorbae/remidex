@@ -730,9 +730,6 @@
   .gal-acts { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
   .gal-mini { border: 1px solid var(--border-light); border-radius: 4px; background: var(--surface-3); color: var(--text); font: 11px/1 RemiliaPixel, monospace; padding: 5px 7px 4px; cursor: pointer; text-decoration: none; }
   .gal-mini:hover:not(:disabled) { border-color: var(--accent); }
-  .gal-mini.danger { color: #b32a20; border-color: #d6372b66; background: #d6372b14; }
-  .gal-mini.danger:hover:not(:disabled) { background: #d6372b; color: #fff; border-color: #d6372b; }
-  [data-theme=dark] .gal-mini.danger { color: #ff8a80; }
   .gal-mini:disabled { opacity: .45; cursor: default; }
 
   /* Level-up pop-up */
@@ -1087,20 +1084,14 @@
             <div class="gal-list" id="galQueueList"></div>
           </div>
 
-          <div id="galDeleteManual" class="gal-row-flex" style="margin-top:10px;padding:8px 10px;border:1px solid var(--border-light);border-radius:8px;background:var(--surface-1)">
-            <input type="text" class="gal-in" id="galDeleteIdIn" placeholder="Delete post from RemiliaNET by ID or URL (e.g. #12345 or remilia.net/db/posts/12345)" style="flex:1;min-width:200px" spellcheck="false" autocomplete="off">
-            <button type="button" class="gal-mini danger" id="galDeleteIdBtn">Delete Post</button>
-          </div>
-
           <div id="galResultsWrap" style="margin-top:12px;display:none">
             <div class="sec" style="margin-top:0">
               <span>Recent Uploads</span><small id="galResCount"></small>
             </div>
             <div class="gal-row-flex" style="justify-content:flex-end;margin-bottom:6px">
-              <button type="button" class="gal-mini danger" id="galDeleteAllBtn" style="display:none">Delete All Posted</button>
               <button type="button" class="gal-mini" id="galRetryFailedBtn" style="display:none">Retry Failed</button>
-              <button type="button" class="gal-mini" id="galClearDoneBtn" title="Remove completed entries from this list only">Clear Posted</button>
-              <button type="button" class="gal-mini" id="galClearResBtn" title="Clear this history list only">Clear All</button>
+              <button type="button" class="gal-mini" id="galClearDoneBtn">Clear Posted</button>
+              <button type="button" class="gal-mini" id="galClearResBtn">Clear All</button>
             </div>
             <div class="gal-list" id="galResultsList"></div>
           </div>
@@ -4207,8 +4198,6 @@ function renderGallery() {
   resWrap.style.display = res.length ? "" : "none";
   if (res.length) {
     const failedCount = res.filter(r => r.ok !== true).length;
-    const deletable = res.filter(r => r.ok === true && !r.duplicate && r.post_id);
-    $("galDeleteAllBtn").style.display = deletable.length ? "" : "none";
     $("galRetryFailedBtn").style.display = res.some(r => r.can_retry) ? "" : "none";
     $("galResCount").textContent = `${res.length} item${res.length === 1 ? "" : "s"}` + (failedCount ? ` · ${failedCount} failed` : "");
     const rl = $("galResultsList");
@@ -4261,13 +4250,6 @@ function renderGallery() {
         link.rel = "noopener noreferrer";
         link.textContent = `#${r.post_id} ↗`;
         acts.appendChild(link);
-        const delB = document.createElement("button");
-        delB.type = "button";
-        delB.className = "gal-mini danger";
-        delB.textContent = "Delete";
-        delB.title = r.duplicate ? "Duplicate match — may belong to original uploader" : "Permanently delete this post from RemiliaNET";
-        delB.onclick = () => galDeletePost(r.post_id, r.id, Boolean(r.duplicate));
-        acts.appendChild(delB);
       }
       if (r.can_retry) {
         const ret = document.createElement("button");
@@ -4277,7 +4259,6 @@ function renderGallery() {
       }
       const rm = document.createElement("button");
       rm.type = "button"; rm.className = "gal-mini"; rm.textContent = "×";
-      rm.title = "Remove from RemiDex history only";
       rm.onclick = () => galItemAction("remove", r.id);
       acts.appendChild(rm);
       row.append(pic, main, acts);
@@ -4311,65 +4292,6 @@ async function galItemAction(op, id, extra) {
     const d = await post("/api/gallery/item", {op, id, ...(extra || {})});
     if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
   } catch (e) { galShowBanner("Could not update item (" + e.message + ")", true); }
-}
-
-function galParsePostRef(raw) {
-  const s = String(raw || "").trim();
-  const m = s.match(/^(?:#?(\d{1,12})|https?:\/\/(?:www\.)?remilia\.net\/db\/posts\/(\d{1,12})(?:[/?#].*)?)$/);
-  return m ? Number(m[1] || m[2]) : null;
-}
-
-async function galDeletePost(postId, resultId, isDuplicate) {
-  const warn = isDuplicate
-    ? `Post #${postId} was skipped as a duplicate and may belong to another user.\nTry deleting #${postId} from RemiliaNET?`
-    : `Permanently delete post #${postId} from RemiliaNET?`;
-  if (!window.confirm(warn)) return false;
-  galShowBanner(`Deleting #${postId} from RemiliaNET…`, false);
-  try {
-    const d = await post("/api/gallery/delete-post", {post_id: postId, result_id: resultId || null});
-    if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
-    if (d && d.ok) {
-      galShowBanner(`Deleted #${postId} from RemiliaNET` + (d.privatized ? " (privatized first)." : "."), false);
-      return true;
-    }
-    galShowBanner((d && d.error) || `Could not delete #${postId} from RemiliaNET`, true);
-    return false;
-  } catch (e) {
-    galShowBanner(e.message === "HTTP 409" ? "Sign in to RemiliaNET first" : `Delete failed (${e.message})`, true);
-    return false;
-  }
-}
-
-async function galDeleteAllPosted() {
-  const targets = ((galState && galState.results) || []).filter(r => r.ok === true && !r.duplicate && r.post_id);
-  if (!targets.length) return;
-  if (!window.confirm(`Permanently delete ${targets.length} posted image${targets.length === 1 ? "" : "s"} shown in Recent Uploads from RemiliaNET?`)) return;
-  const btn = $("galDeleteAllBtn");
-  btn.disabled = true;
-  let deleted = 0;
-  try {
-    for (let i = 0; i < targets.length; i++) {
-      const t = targets[i];
-      galShowBanner(`Deleting ${i + 1}/${targets.length}: #${t.post_id} from RemiliaNET…`, false);
-      let d = await post("/api/gallery/delete-post", {post_id: t.post_id, result_id: t.id});
-      if (d && !d.ok && d.status === 429 && d.retry_after > 0 && d.retry_after <= 30) {
-        galShowBanner(`Rate limited while deleting — waiting ${Math.ceil(d.retry_after)}s…`, false);
-        await new Promise(ok => setTimeout(ok, (d.retry_after + 0.5) * 1000));
-        d = await post("/api/gallery/delete-post", {post_id: t.post_id, result_id: t.id});
-      }
-      if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
-      if (!d || !d.ok) {
-        galShowBanner(`Stopped after deleting ${deleted}/${targets.length}: ${(d && d.error) || "failed"}`, true);
-        return;
-      }
-      deleted++;
-    }
-    galShowBanner(`Deleted all ${deleted} post${deleted === 1 ? "" : "s"} from RemiliaNET.`, false);
-  } catch (e) {
-    galShowBanner(`Stopped after deleting ${deleted}/${targets.length}: ${e.message}`, true);
-  } finally {
-    btn.disabled = false;
-  }
 }
 
 async function galQueueBatch() {
@@ -4521,13 +4443,6 @@ async function galQueueBatch() {
   $("galCtrlGap").onchange = () => galControl({gap: Number($("galCtrlGap").value) || 16});
   $("galCtrlSkipDup").onchange = () => galControl({skip_duplicates: $("galCtrlSkipDup").checked});
   $("galClearQueueBtn").onclick = () => galControl({op: "clear_queue"});
-  $("galDeleteAllBtn").onclick = galDeleteAllPosted;
-  $("galDeleteIdBtn").onclick = async () => {
-    const pid = galParsePostRef($("galDeleteIdIn").value);
-    if (!pid) { galShowBanner("Enter a valid post ID (#12345) or RemiliaNET Gallery URL", true); return; }
-    if (await galDeletePost(pid, null, false)) $("galDeleteIdIn").value = "";
-  };
-  $("galDeleteIdIn").onkeydown = e => { if (e.key === "Enter") $("galDeleteIdBtn").click(); };
   $("galRetryFailedBtn").onclick = () => galControl({op: "retry_failed"});
   $("galClearDoneBtn").onclick = () => galControl({op: "clear_done"});
   $("galClearResBtn").onclick = () => galControl({op: "clear_results"});
