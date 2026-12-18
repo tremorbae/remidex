@@ -116,6 +116,39 @@ def _is_oidc_url(url, require_oidc_path=False):
     return True
 
 
+def _safe_filename(name):
+    clean = re.sub(r'["\r\n\\]', "_", str(name or "upload.bin")).strip()
+    return clean or "upload.bin"
+
+
+def _media_content_type(path):
+    suffix = Path(path).suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if suffix == ".png":
+        return "image/png"
+    if suffix == ".gif":
+        return "image/gif"
+    if suffix == ".webp":
+        return "image/webp"
+    if suffix == ".mov":
+        return "video/quicktime"
+    if suffix in (".mp4", ".webm"):
+        return f"video/{suffix[1:]}"
+    return "application/octet-stream"
+
+
+def _parse_api_payload(raw_bytes):
+    if not raw_bytes:
+        return None
+    text = raw_bytes.decode("utf-8", "replace")
+    try:
+        return json.loads(text)
+    except Exception:
+        clean = text.strip()
+        return {"_raw_text": clean[:1000]} if clean else None
+
+
 class Site:
     """An HTTP client session with remilia.net, with persistent cookies and sign-in."""
 
@@ -175,9 +208,9 @@ class Site:
                     return clean
         return ""
 
-    def api(self, method, path, body=None, _retry_auth=True):
+    def api_full(self, method, path, body=None, _retry_auth=True, timeout=30):
         """Sends an HTTP request with saved sign-in cookies (or routes via Browser Relay when active).
-        Status 0 means it couldn't be sent or connection failed."""
+        Returns (status_code, lower_headers_dict, parsed_json_or_raw_text_dict). Status 0 means connection failure."""
         url = SITE + path if str(path).startswith("/") else str(path)
         parsed = urllib.parse.urlparse(url)
         is_oidc = (parsed.path or "").startswith("/oidc/")
@@ -185,19 +218,18 @@ class Site:
             req_headers = {"Accept": "application/json"}
             if body is not None:
                 req_headers["Content-Type"] = "application/json"
-            status, _, raw_bytes, cf, err = relay.request(self._relay_handle(), method, url, body=body, headers=req_headers, timeout=35)
+            status, resp_hdrs, raw_bytes, cf, err = relay.request(
+                self._relay_handle(), method, url, body=body, headers=req_headers, timeout=max(35, int(timeout))
+            )
+            lower_hdrs = {str(k).lower(): str(v) for k, v in (resp_hdrs or {}).items()}
             if cf:
                 note_health(0)
-                return 403, {"error": "Cloudflare check required in Chrome on www.remilia.net", "cf_challenge": True}
+                return 403, lower_hdrs, {"error": "Cloudflare check required in Chrome on www.remilia.net", "cf_challenge": True}
             if err in ("companion_offline", "companion_busy", "companion_timeout", "relay_inactive", "bad_relay_payload") or str(err or "").startswith("relay_error:"):
                 note_health(0)
-                return 0, {"error": err}
-            try:
-                result_body = json.loads(raw_bytes.decode("utf-8", "replace")) if raw_bytes else None
-            except Exception:
-                result_body = None
+                return 0, lower_hdrs, {"error": err}
             note_health(status)
-            return status, result_body
+            return status, lower_hdrs, _parse_api_payload(raw_bytes)
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
@@ -220,39 +252,49 @@ class Site:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         for _ in range(5):
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     if same_origin:
                         self._update_cookies(resp.headers)
                     raw = resp.read()
                     status = resp.status
-                    try:
-                        result_body = json.loads(raw.decode("utf-8", "replace")) if raw else None
-                    except Exception:
-                        result_body = None
+                    lower_hdrs = {str(k).lower(): str(v) for k, v in (resp.headers.items() if resp.headers else ())}
                     if status == 401 and _retry_auth and not is_oidc and self.cookies.get("refreshToken"):
                         if self.refresh_token():
-                            return self.api(method, path, body, _retry_auth=False)
+                            return self.api_full(method, path, body, _retry_auth=False, timeout=timeout)
                     note_health(status)
-                    return status, result_body
+                    return status, lower_hdrs, _parse_api_payload(raw)
             except urllib.error.HTTPError as e:
                 if same_origin:
                     self._update_cookies(e.headers)
                 raw = e.read()
-                try:
-                    result_body = json.loads(raw.decode("utf-8", "replace")) if raw else None
-                except Exception:
-                    result_body = None
+                lower_hdrs = {str(k).lower(): str(v) for k, v in (e.headers.items() if e.headers else ())}
                 if e.code == 401 and _retry_auth and not is_oidc and self.cookies.get("refreshToken"):
                     if self.refresh_token():
-                        return self.api(method, path, body, _retry_auth=False)
+                        return self.api_full(method, path, body, _retry_auth=False, timeout=timeout)
                 note_health(e.code)
-                return e.code, result_body
+                return e.code, lower_hdrs, _parse_api_payload(raw)
             except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError):
                 note_health(0)
                 if method not in ("GET", "HEAD"):
-                    return 0, None  # a craft, poke or claim may have gone through: never duplicate mutating calls
+                    return 0, {}, None  # a craft, poke or claim may have gone through: never duplicate mutating calls
                 time.sleep(1)
-        return 0, None
+        return 0, {}, None
+
+    def api(self, method, path, body=None, _retry_auth=True):
+        """Sends an HTTP request with saved sign-in cookies (or routes via Browser Relay when active).
+        Status 0 means it couldn't be sent or connection failed."""
+        status, _, parsed = self.api_full(method, path, body, _retry_auth=_retry_auth)
+        if isinstance(parsed, dict) and set(parsed) == {"_raw_text"}:
+            return status, None
+        return status, parsed
+
+    def signed_api_full(self, method, path, body=None, timeout=30):
+        """Sends an API request returning (status, headers, body); reloads session once on 401."""
+        status, hdrs, answer = self.api_full(method, path, body, timeout=timeout)
+        if status == 401:
+            self.restore_sign_in()
+            status, hdrs, answer = self.api_full(method, path, body, timeout=timeout)
+        return status, hdrs, answer
 
     def signed_api(self, method, path, body=None):
         """Sends an API request; if 401 is returned, reloads cookies/session and tries once more."""
@@ -424,94 +466,94 @@ class Site:
         """Downloads a file from the site (attaching credentials only for SITE's own origin)."""
         return self.download_checked(path)[0]
 
-    def upload(self, path):
-        """Uploads a picture or video to RemiliaNET for chat. Returns (media_id, None) or (None, error)."""
+    def _post_multipart(self, url, fields, file_field, path, timeout=60):
+        """Posts multipart/form-data to url (on SITE) via Browser Relay or direct HTTP.
+        Returns (status, lower_headers, parsed_body, cf_challenge, error_code)."""
         path = Path(path)
         if not path.is_file():
-            return None, "file not found"
+            return 0, {}, None, False, "file not found"
         boundary = f"----WebKitFormBoundary{secrets.token_hex(16)}"
-        content_type = "application/octet-stream"
-        if path.suffix in (".jpg", ".jpeg"):
-            content_type = "image/jpeg"
-        elif path.suffix == ".png":
-            content_type = "image/png"
-        elif path.suffix == ".gif":
-            content_type = "image/gif"
-        elif path.suffix == ".webp":
-            content_type = "image/webp"
-        elif path.suffix == ".mov":
-            content_type = "video/quicktime"
-        elif path.suffix in (".mp4", ".webm"):
-            content_type = f"video/{path.suffix[1:]}"
-
-        if self._use_relay(f"{SITE}/media/upload/"):
-            try:
-                if path.stat().st_size > 11_500_000:
-                    return None, "the file is too large for companion upload"
-            except OSError:
-                return None, "file not found"
-        file_data = path.read_bytes()
-        body = (
+        content_type = _media_content_type(path)
+        fname = _safe_filename(path.name)
+        parts = []
+        for k, v in (fields or {}).items():
+            parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n').encode("utf-8"))
+        parts.append((
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{fname}"\r\n'
             f"Content-Type: {content_type}\r\n\r\n"
-        ).encode("utf-8") + file_data + f"\r\n--{boundary}--\r\n".encode("utf-8")
-
-        if self._use_relay(f"{SITE}/media/upload/"):
-            st, _, raw_bytes, cf, err = relay.request(
+        ).encode("utf-8"))
+        use_relay = self._use_relay(url)
+        try:
+            file_size = path.stat().st_size
+        except OSError:
+            return 0, {}, None, False, "file not found"
+        if use_relay and file_size > 11_000_000:
+            return 413, {}, {"error": "the file is too large for companion upload"}, False, None
+        file_data = path.read_bytes()
+        body = b"".join(parts) + file_data + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        ct_header = f"multipart/form-data; boundary={boundary}"
+        if use_relay:
+            st, resp_hdrs, raw_bytes, cf, err = relay.request(
                 self._relay_handle(),
                 "POST",
-                f"{SITE}/media/upload/",
+                url,
                 binary_body=body,
-                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-                timeout=60,
+                headers={"Accept": "application/json", "Content-Type": ct_header},
+                timeout=timeout,
             )
-            if cf or err or st not in (200, 201):
-                note_health(0 if cf or err else st)
-                if cf:
-                    return None, "Cloudflare check required in Chrome"
-                if err:
-                    return None, f"upload failed ({err})"
-                return None, f"the upload was refused (HTTP {st})"
-            try:
-                data = json.loads(raw_bytes.decode("utf-8", "replace")) if raw_bytes else {}
-            except Exception:
-                data = {}
-            if not isinstance(data, dict):
-                data = {}
-            token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
-            if not token:
-                return None, "the upload was refused"
-        else:
-            headers = {
-                "User-Agent": USER_AGENT,
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Origin": SITE,
-                "Referer": SITE + "/",
-            }
-            cookie_hdr = self._cookie_header()
-            if cookie_hdr:
-                headers["Cookie"] = cookie_hdr
-            if "authToken" in self.cookies:
-                headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
-            req = urllib.request.Request(f"{SITE}/media/upload/", data=body, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    self._update_cookies(resp.headers)
-                    raw = resp.read()
-                    try:
-                        data = json.loads(raw) if raw else {}
-                    except Exception:
-                        data = {}
-                    if not isinstance(data, dict):
-                        data = {}
-                    token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
-                    if resp.status not in (200, 201) or not token:
-                        note_health(resp.status)
-                        return None, "the upload was refused"
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                note_health(0)
-                return None, f"upload failed: {e}"
+            lower_hdrs = {str(k).lower(): str(v) for k, v in (resp_hdrs or {}).items()}
+            note_health(0 if cf or err else st)
+            return st, lower_hdrs, _parse_api_payload(raw_bytes), cf, err
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Content-Type": ct_header,
+            "Origin": SITE,
+            "Referer": SITE + "/",
+        }
+        cookie_hdr = self._cookie_header()
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        if "authToken" in self.cookies:
+            headers["Authorization"] = f"Bearer {self.cookies['authToken']}"
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                self._update_cookies(resp.headers)
+                raw = resp.read()
+                lower_hdrs = {str(k).lower(): str(v) for k, v in (resp.headers.items() if resp.headers else ())}
+                note_health(resp.status)
+                return resp.status, lower_hdrs, _parse_api_payload(raw), False, None
+        except urllib.error.HTTPError as e:
+            self._update_cookies(e.headers)
+            raw = e.read()
+            lower_hdrs = {str(k).lower(): str(v) for k, v in (e.headers.items() if e.headers else ())}
+            cf = relay.has_cf_challenge(e.code, lower_hdrs, raw[:4096])
+            note_health(0 if cf else e.code)
+            return e.code, lower_hdrs, _parse_api_payload(raw), cf, None
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            note_health(0)
+            return 0, {}, None, False, f"upload failed: {e}"
+
+    def upload_remiliadb(self, path, upload_id):
+        """Uploads a media file to RemiliaDB Gallery (POST /media/upload/remiliadb) with upload_id UUID.
+        Returns (status, lower_headers, parsed_body_dict, cf_challenge, error_code)."""
+        return self._post_multipart(f"{SITE}/media/upload/remiliadb", {"upload_id": str(upload_id)}, "file", path, timeout=120)
+
+    def upload(self, path):
+        """Uploads a picture or video to RemiliaNET for chat. Returns (media_id, None) or (None, error)."""
+        st, _, data, cf, err = self._post_multipart(f"{SITE}/media/upload/", None, "file", path, timeout=60)
+        if cf:
+            return None, "Cloudflare check required in Chrome"
+        if err:
+            return None, f"upload failed ({err})"
+        if st not in (200, 201):
+            return None, "the file is too large for companion upload" if st == 413 else f"the upload was refused (HTTP {st})"
+        data = data if isinstance(data, dict) else {}
+        token = data.get("media_id") or data.get("mediaId") or data.get("id") or data.get("token")
+        if not token:
+            return None, "the upload was refused"
 
         status, res = self.api("POST", "/media/upload/confirm", {"tokens": [token]})
         media_list = (res.get("media") if isinstance(res, dict) else None) or []

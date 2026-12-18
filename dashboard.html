@@ -680,6 +680,56 @@
   .empty { font-size: 13px; color: var(--text-2); padding: 6px 2px; }
   .credit { font-size: 11px; color: var(--text-2); margin-top: 12px; line-height: 1.45; }
 
+  /* Gallery Batch Upload */
+  .gal-drop { border: 2px dashed var(--border-light); border-radius: 10px; padding: 14px; text-align: center; background: var(--surface-1); cursor: pointer; transition: border-color .15s, background .15s; }
+  .gal-drop.drag { border-color: var(--accent); background: var(--surface-2); }
+  .gal-drop b { font: 13px/1.2 RemiliaPixel, monospace; letter-spacing: .04em; color: var(--text); }
+  .gal-drop p { margin: 5px 0 0; font-size: 12px; color: var(--text-2); }
+  .gal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; margin-top: 10px; }
+  .gal-thumb { position: relative; border: 1px solid var(--border-light); border-radius: 8px; background: var(--surface-1); padding: 5px; display: grid; gap: 4px; font-size: 11px; }
+  .gal-thumb img, .gal-thumb .gal-vid { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 5px; background: var(--surface-3); display: grid; place-items: center; font: 11px RemiliaPixel, monospace; color: var(--text-2); }
+  .gal-thumb .gal-fn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .gal-thumb .gal-meta { font-size: 10px; color: var(--text-2); display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+  .gal-thumb.bad { border-color: #d6372b; }
+  .gal-thumb .gal-x { position: absolute; top: 3px; right: 3px; border: 0; border-radius: 4px; background: #000a; color: #fff; width: 18px; height: 18px; line-height: 18px; text-align: center; cursor: pointer; font-size: 11px; }
+  .gal-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 12px; padding: 12px; border: 1px solid var(--border-light); border-radius: 9px; background: var(--surface-1); }
+  .gal-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-2); }
+  .gal-field.full { grid-column: 1 / -1; }
+  .gal-field label { font: 11px/1 RemiliaPixel, monospace; letter-spacing: .04em; color: var(--text); }
+  .gal-in, .gal-sel, .gal-txt { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-light); border-radius: 5px; background: var(--surface-2); color: var(--text); font: 13px/1.3 Hei, ui-monospace, monospace; }
+  .gal-txt { resize: vertical; min-height: 44px; }
+  .gal-row-flex { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .gal-tags-box { position: relative; }
+  .gal-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 5px; }
+  .gal-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 5px; background: var(--surface-3); border: 1px solid var(--border-light); font-size: 11px; color: var(--text); }
+  .gal-chip button { border: 0; background: none; color: var(--text-2); cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; }
+  .gal-suggest { position: absolute; left: 0; right: 0; top: 100%; z-index: 30; max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); box-shadow: 0 6px 18px #0004; display: none; }
+  .gal-suggest.open { display: block; }
+  .gal-suggest button { display: flex; justify-content: space-between; width: 100%; border: 0; background: none; color: var(--text); padding: 6px 9px; font: 12px/1.2 Hei, monospace; text-align: left; cursor: pointer; }
+  .gal-suggest button:hover { background: var(--surface-3); }
+  .gal-suggest small { color: var(--text-2); }
+  .gal-banner { margin-bottom: 10px; padding: 8px 10px; border-radius: 7px; border: 1px solid #d6852b88; background: #e89b2d1f; color: var(--text); font-size: 12px; display: none; }
+  .gal-banner.err { border-color: #d6372b88; background: #d6372b1a; }
+  .gal-banner.show { display: block; }
+  .gal-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .gal-item { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 9px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border-light); font-size: 12px; }
+  .gal-item .gal-pic { width: 44px; height: 44px; border-radius: 6px; object-fit: cover; background: var(--surface-3); display: grid; place-items: center; font: 10px RemiliaPixel, monospace; color: var(--text-2); overflow: hidden; }
+  .gal-item .gal-pic img { width: 100%; height: 100%; object-fit: cover; }
+  .gal-item .gal-main { min-width: 0; }
+  .gal-item .gal-name { font-weight: bold; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gal-item .gal-sub { font-size: 11px; color: var(--text-2); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gal-item .gal-err { font-size: 11px; color: #d6372b; margin-top: 2px; }
+  [data-theme=dark] .gal-item .gal-err { color: #ff8a80; }
+  .gal-badge { font: 10px/1 RemiliaPixel, monospace; padding: 3px 6px 2px; border-radius: 4px; border: 1px solid var(--border-light); background: var(--surface-3); color: var(--text); white-space: nowrap; }
+  .gal-badge.ok { color: #2c8a3a; border-color: #3aa84d66; background: #3aa84d1a; }
+  .gal-badge.bad { color: #b32a20; border-color: #d6372b66; background: #d6372b1a; }
+  .gal-badge.wait { color: #9c6200; border-color: #d6852b66; background: #d6852b1a; }
+  [data-theme=dark] .gal-badge.ok { color: #7ed58c; } [data-theme=dark] .gal-badge.bad { color: #ff8a80; } [data-theme=dark] .gal-badge.wait { color: #ffd17a; }
+  .gal-acts { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+  .gal-mini { border: 1px solid var(--border-light); border-radius: 4px; background: var(--surface-3); color: var(--text); font: 11px/1 RemiliaPixel, monospace; padding: 5px 7px 4px; cursor: pointer; text-decoration: none; }
+  .gal-mini:hover:not(:disabled) { border-color: var(--accent); }
+  .gal-mini:disabled { opacity: .45; cursor: default; }
+
   /* Level-up pop-up */
   .toast { position: fixed; z-index: 70; top: 64px; right: 16px; width: min(340px, calc(100% - 32px)); opacity: 0; transform: translateY(-14px) scale(.97);
     transition: opacity .3s, transform .3s; pointer-events: none; }
@@ -916,6 +966,134 @@
             <option value="tier">Tier: Junk, Tin, Bronze…</option><option value="owned">Owned first</option></select></label>
           <button class="chip" type="button" id="invCount">–</button><button class="fold" type="button" data-fold="inventory">▾ Hide</button></div>
         <div class="content pluses"><div class="bag" id="bag"></div></div>
+      </section>
+  </div>
+  <div class="col wide" id="galSection" style="margin-top: 1.2rem">
+      <section class="module">
+        <div class="header">
+          <div class="title"><span>画廊</span><span>Gallery Batch Upload</span></div>
+          <div class="chip" id="galStat">–</div>
+          <button class="fold" type="button" data-fold="gallery">▾ Hide</button>
+        </div>
+        <div class="content pluses">
+          <div class="gal-banner" id="galBanner"></div>
+          <div class="gal-drop" id="galDrop" tabindex="0">
+            <b>DROP IMAGES OR VIDEOS HERE · OR CLICK TO SELECT</b>
+            <p id="galLimitsNote">Images up to 10 MB (JPG/PNG/GIF/WEBP). RemiliaNET enforces a 15s cooldown per post; automatic Retry-After backoff preserves your upload quota.</p>
+            <input type="file" id="galFileInput" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/quicktime" multiple style="display:none">
+          </div>
+          <div class="gal-grid" id="galStageGrid" style="display:none"></div>
+          <div class="gal-form" id="galForm">
+            <div class="gal-field">
+              <label for="galRating">Rating</label>
+              <select class="gal-sel" id="galRating">
+                <option value="s">Safe (s)</option>
+                <option value="q">Questionable (q)</option>
+                <option value="e">Explicit (e)</option>
+              </select>
+            </div>
+            <div class="gal-field">
+              <label for="galImgType">Image Type</label>
+              <select class="gal-sel" id="galImgType">
+                <option value="">None / Auto</option>
+                <option value="illustration">Illustration</option>
+                <option value="photograph">Photograph</option>
+                <option value="meme">Meme</option>
+                <option value="graphic">Graphic</option>
+                <option value="scan">Scan</option>
+                <option value="render">Render</option>
+              </select>
+            </div>
+            <div class="gal-field">
+              <label for="galListSel">Collection List</label>
+              <div class="gal-row-flex" style="flex-wrap:nowrap">
+                <select class="gal-sel" id="galListSel" style="flex:1"><option value="">No list</option></select>
+                <button type="button" class="gal-mini" id="galRefreshListsBtn" title="Refresh lists">↻</button>
+                <button type="button" class="gal-mini" id="galNewListBtn">+ List</button>
+              </div>
+              <div class="gal-row-flex" id="galNewListBar" style="display:none;margin-top:4px">
+                <input type="text" class="gal-in" id="galNewListTitle" placeholder="List title" maxlength="100" style="flex:1;min-width:110px">
+                <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;font-family:inherit"><input type="checkbox" id="galNewListPriv"> Private</label>
+                <button type="button" class="gal-mini" id="galNewListSave">Create</button>
+                <button type="button" class="gal-mini" id="galNewListCancel">✕</button>
+              </div>
+            </div>
+            <div class="gal-field">
+              <label for="galGap">Post Delay (sec)</label>
+              <input type="number" class="gal-in" id="galGap" min="5" max="300" step="1" value="16">
+              <small style="font-size:10px;color:var(--text-2)">Default 16s matches RemiliaDB's 15s post limit</small>
+            </div>
+            <div class="gal-field full gal-tags-box">
+              <label for="galTagIn">Shared Tags</label>
+              <div class="gal-chips" id="galTagChips"></div>
+              <input type="text" class="gal-in" id="galTagIn" placeholder="Type tags (e.g. #milady @artist !copyright %character species:cat) — Enter or comma to add" autocomplete="off" spellcheck="false">
+              <div class="gal-suggest" id="galTagSuggest"></div>
+              <small style="font-size:10px;color:var(--text-2)">Prefixes: <code>#general</code> · <code>@artist</code> · <code>!copyright</code> · <code>%character</code> · <code>species:</code> · <code>lore:</code> · <code>meta:</code></small>
+            </div>
+            <div class="gal-field">
+              <label for="galSource">Shared Source (optional)</label>
+              <input type="text" class="gal-in" id="galSource" placeholder="https://..." maxlength="500">
+            </div>
+            <div class="gal-field">
+              <label for="galDesc">Shared Description (optional)</label>
+              <textarea class="gal-txt" id="galDesc" placeholder="Description applied to queued posts..." maxlength="2000"></textarea>
+            </div>
+            <div class="gal-field full">
+              <div class="gal-row-flex" style="justify-content:space-between">
+                <label style="font-family:inherit;font-size:12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="galSkipDup" checked> Skip duplicates automatically (<code>dupe_check</code>)</label>
+                <div class="gal-row-flex">
+                  <span id="galStageProg" style="font-size:12px;color:var(--text-2)"></span>
+                  <button type="button" class="makebtn plain" id="galPickBtn">Select Files…</button>
+                  <button type="button" class="makebtn plain" id="galClearSelBtn" style="display:none">Clear Selected</button>
+                  <button type="button" class="makebtn" id="galSubmitBtn" disabled>Queue 0 Files</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="galEditDrawer" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2)">
+            <div class="gal-row-flex" style="justify-content:space-between;margin-bottom:6px">
+              <b style="font:12px RemiliaPixel,monospace" id="galEditTitle">EDIT QUEUED ITEM</b>
+              <button type="button" class="gal-mini" id="galEditCancel">✕ Close</button>
+            </div>
+            <div class="gal-form" style="margin-top:0;border:0;padding:4px 0 0;background:transparent">
+              <div class="gal-field"><label for="galEditRating">Rating</label><select class="gal-sel" id="galEditRating"><option value="s">Safe (s)</option><option value="q">Questionable (q)</option><option value="e">Explicit (e)</option></select></div>
+              <div class="gal-field"><label for="galEditImgType">Image Type</label><select class="gal-sel" id="galEditImgType"><option value="">None / Auto</option><option value="illustration">Illustration</option><option value="photograph">Photograph</option><option value="meme">Meme</option><option value="graphic">Graphic</option><option value="scan">Scan</option><option value="render">Render</option></select></div>
+              <div class="gal-field"><label for="galEditList">List</label><select class="gal-sel" id="galEditList"><option value="">No list</option></select></div>
+              <div class="gal-field"><label for="galEditSource">Source</label><input type="text" class="gal-in" id="galEditSource" maxlength="500"></div>
+              <div class="gal-field full"><label for="galEditTags">Tags (comma or space separated)</label><input type="text" class="gal-in" id="galEditTags"></div>
+              <div class="gal-field full"><label for="galEditDesc">Description</label><textarea class="gal-txt" id="galEditDesc" maxlength="2000"></textarea></div>
+              <div class="gal-field full"><div class="gal-row-flex" style="justify-content:flex-end"><button type="button" class="makebtn" id="galEditSave">Save Item</button></div></div>
+            </div>
+          </div>
+
+          <div id="galControls" style="margin-top:12px;display:none">
+            <div class="sec" style="margin-top:0">
+              <span>Queue</span><small id="galQueueCount">0 waiting</small>
+            </div>
+            <div class="gal-row-flex" style="justify-content:space-between;margin-bottom:6px">
+              <div class="gal-row-flex">
+                <button type="button" class="makebtn" id="galPauseBtn">Pause</button>
+                <label style="font-size:12px;display:inline-flex;align-items:center;gap:5px">Delay <input type="number" class="gal-in" id="galCtrlGap" min="5" max="300" step="1" style="width:64px"> s</label>
+                <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="galCtrlSkipDup"> Skip dups</label>
+              </div>
+              <button type="button" class="gal-mini" id="galClearQueueBtn">Clear Queue</button>
+            </div>
+            <div class="gal-list" id="galQueueList"></div>
+          </div>
+
+          <div id="galResultsWrap" style="margin-top:12px;display:none">
+            <div class="sec" style="margin-top:0">
+              <span>Recent Uploads</span><small id="galResCount"></small>
+            </div>
+            <div class="gal-row-flex" style="justify-content:flex-end;margin-bottom:6px">
+              <button type="button" class="gal-mini" id="galRetryFailedBtn" style="display:none">Retry Failed</button>
+              <button type="button" class="gal-mini" id="galClearDoneBtn">Clear Posted</button>
+              <button type="button" class="gal-mini" id="galClearResBtn">Clear All</button>
+            </div>
+            <div class="gal-list" id="galResultsList"></div>
+          </div>
+        </div>
       </section>
   </div>
   <div class="col win" id="win" role="dialog" aria-labelledby="modalEn">
@@ -3361,6 +3539,7 @@ async function refresh() {
   }
   if (!book || (bookRemoved !== undefined && data.recipes_removed !== bookRemoved)) loadBook();
   bookRemoved = data.recipes_removed;
+  if (typeof loadGallery === "function") loadGallery();
   try { render(); } catch (e) { console.error("RemiDex: couldn't draw the page", e); }  // (a mistake in the page isn't the dashboard being offline)
 }
 refresh(); setInterval(() => { try { render(false); } catch {} }, 1000);
@@ -3379,7 +3558,7 @@ function listen() {
   stream.onopen = () => {
     live = true;
     streamBackoffMs = 3000;
-    if (lostAt && Date.now() - lostAt > 8000) { refresh(); loadMe(); loadTrophies(); }
+    if (lostAt && Date.now() - lostAt > 8000) { refresh(); loadMe(); loadTrophies(); if (typeof loadGallery === "function") loadGallery(); }
     lostAt = 0;
   };
   stream.onerror = () => {
@@ -3615,6 +3794,561 @@ $("inviteInput").onkeydown = e => { if (e.key === "Enter") addInvite(); };
 
 checkAdmin();
 adminTimer = setInterval(() => { if (document.visibilityState === "visible" && $("inviteDialog").classList.contains("open")) checkAdmin(); }, 30000);
+
+// ---- Gallery Batch Upload ----
+let galStaged = [];  // [{file, url, media_type, size, err}]
+let galTags = [];
+let galLists = [];
+let galState = null;
+let galFetchedAt = Date.now() / 1000;
+let galEditId = null;
+let galSuggestTimer = null;
+let galLoadSeq = 0;
+
+function galShowBanner(msg, err) {
+  const b = $("galBanner");
+  if (!b) return;
+  if (!msg) { b.textContent = ""; b.className = "gal-banner"; return; }
+  b.textContent = msg;
+  b.className = "gal-banner show" + (err ? " err" : "");
+}
+
+function galNormTag(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return null;
+  let prefix = "";
+  if ("#@!%".includes(s[0])) { prefix = s[0]; s = s.slice(1).trim(); }
+  s = s.replace(/\s+/g, "_");
+  if (!s) return null;
+  return prefix + s;
+}
+
+function galRenderTagChips() {
+  const box = $("galTagChips");
+  box.textContent = "";
+  for (const t of galTags) {
+    const sp = document.createElement("span");
+    sp.className = "gal-chip";
+    const lbl = document.createElement("span");
+    lbl.textContent = t;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "×";
+    btn.onclick = () => { galTags = galTags.filter(x => x !== t); galRenderTagChips(); };
+    sp.append(lbl, btn);
+    box.appendChild(sp);
+  }
+}
+
+function galAddTagsFromText(raw) {
+  const parts = String(raw || "").split(/[\s,]+/).filter(Boolean);
+  for (const p of parts) {
+    const clean = galNormTag(p);
+    if (clean && !galTags.includes(clean) && galTags.length < 100) galTags.push(clean);
+  }
+  galRenderTagChips();
+}
+
+function galStageValidate(file) {
+  const maxMB = galState && galState.companion_active ? (galState.max_upload_bytes / (1024 * 1024)) : 100;
+  const isImg = /^image\/(jpeg|png|gif|webp)$/.test(file.type);
+  const isVid = /^video\/(mp4|webm|quicktime)$/.test(file.type);
+  if (!isImg && !isVid) return "Unsupported file type";
+  if (isImg && file.size > 10 * 1024 * 1024) return "Image exceeds 10 MB";
+  if (isVid && galState && galState.companion_active && file.size > galState.max_upload_bytes) return `Companion mode max ${maxMB.toFixed(1)} MB`;
+  if (isVid && file.size > 100 * 1024 * 1024) return "Video exceeds 100 MB";
+  return null;
+}
+
+function galAddFiles(fileList) {
+  for (const file of fileList || []) {
+    if (galStaged.length >= 150) break;
+    const url = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
+    galStaged.push({file, url, err: galStageValidate(file)});
+  }
+  galRenderStaged();
+}
+
+function galClearStaged() {
+  for (const s of galStaged) if (s.url) URL.revokeObjectURL(s.url);
+  galStaged = [];
+  $("galFileInput").value = "";
+  galRenderStaged();
+}
+
+function galRenderStaged() {
+  const grid = $("galStageGrid");
+  grid.textContent = "";
+  const valid = galStaged.filter(s => !s.err);
+  $("galClearSelBtn").style.display = galStaged.length ? "" : "none";
+  $("galSubmitBtn").disabled = valid.length === 0;
+  $("galSubmitBtn").textContent = `Queue ${valid.length} File${valid.length === 1 ? "" : "s"}`;
+  if (!galStaged.length) { grid.style.display = "none"; return; }
+  grid.style.display = "";
+  galStaged.forEach((s, idx) => {
+    const card = document.createElement("div");
+    card.className = "gal-thumb" + (s.err ? " bad" : "");
+    if (s.url) {
+      const img = document.createElement("img");
+      img.src = s.url;
+      img.alt = s.file.name;
+      card.appendChild(img);
+    } else {
+      const vid = document.createElement("div");
+      vid.className = "gal-vid";
+      vid.textContent = "VIDEO";
+      card.appendChild(vid);
+    }
+    const fn = document.createElement("div");
+    fn.className = "gal-fn";
+    fn.title = s.file.name;
+    fn.textContent = s.file.name;
+    const meta = document.createElement("div");
+    meta.className = "gal-meta";
+    meta.textContent = s.err ? s.err : `${(s.file.size / (1024 * 1024)).toFixed(2)} MB`;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "gal-x";
+    rm.textContent = "×";
+    rm.onclick = () => {
+      if (s.url) URL.revokeObjectURL(s.url);
+      galStaged.splice(idx, 1);
+      galRenderStaged();
+    };
+    card.append(fn, meta, rm);
+    grid.appendChild(card);
+  });
+}
+
+function galFillListSelects() {
+  for (const id of ["galListSel", "galEditList"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.textContent = "";
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = "No list";
+    sel.appendChild(none);
+    for (const l of galLists) {
+      const opt = document.createElement("option");
+      opt.value = String(l.id);
+      opt.textContent = l.title + (l.is_private ? " (private)" : "");
+      sel.appendChild(opt);
+    }
+    sel.value = prev;
+  }
+}
+
+async function loadGalleryLists(fresh) {
+  try {
+    const r = await fetch("/api/gallery/lists" + (fresh ? "?fresh=1" : ""), {cache: "no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    galLists = Array.isArray(d.lists) ? d.lists : [];
+    galFillListSelects();
+  } catch {}
+}
+
+function galListTitle(id) {
+  if (!id) return "";
+  const hit = galLists.find(l => l.id === id);
+  return hit ? hit.title : `List #${id}`;
+}
+
+function galFormatTagSuggest(tag) {
+  const cat = String(tag.category || "general").toLowerCase();
+  if (cat === "artist") return "@" + tag.name;
+  if (cat === "copyright") return "!" + tag.name;
+  if (cat === "character") return "%" + tag.name;
+  if (["species", "lore", "meta", "contributor"].includes(cat)) return `${cat}:${tag.name}`;
+  return tag.name;
+}
+
+async function galFetchTagSuggest(prefix) {
+  const box = $("galTagSuggest");
+  const clean = String(prefix || "").trim().replace(/^[#@!%]/, "");
+  if (!clean) { box.classList.remove("open"); box.textContent = ""; return; }
+  try {
+    const r = await fetch("/api/gallery/tags?q=" + encodeURIComponent(clean), {cache: "no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    const list = Array.isArray(d.tags) ? d.tags : [];
+    box.textContent = "";
+    if (!list.length) { box.classList.remove("open"); return; }
+    for (const t of list) {
+      const b = document.createElement("button");
+      b.type = "button";
+      const left = document.createElement("span");
+      const token = galFormatTagSuggest(t);
+      left.textContent = token;
+      const right = document.createElement("small");
+      right.textContent = t.count != null ? `${t.category} (${t.count})` : String(t.category || "");
+      b.append(left, right);
+      b.onmousedown = e => {
+        e.preventDefault();
+        if (!galTags.includes(token) && galTags.length < 100) { galTags.push(token); galRenderTagChips(); }
+        $("galTagIn").value = "";
+        box.classList.remove("open");
+      };
+      box.appendChild(b);
+    }
+    box.classList.add("open");
+  } catch {}
+}
+
+function galWaitSec(targetEpoch) {
+  if (!targetEpoch) return 0;
+  const estNow = (Date.now() / 1000) - (Date.now() / 1000 - galFetchedAt) + (Date.now() / 1000 - galFetchedAt);
+  return Math.max(0, Math.ceil(targetEpoch - Date.now() / 1000));
+}
+
+function galOpenEdit(item) {
+  galEditId = item.id;
+  $("galEditTitle").textContent = "EDIT: " + (item.filename || item.file);
+  $("galEditRating").value = item.rating || "s";
+  $("galEditImgType").value = item.image_type || "";
+  $("galEditImgType").disabled = item.media_type === "video";
+  $("galEditList").value = item.list_id ? String(item.list_id) : "";
+  $("galEditSource").value = item.source || "";
+  $("galEditTags").value = (item.tags || []).join(", ");
+  $("galEditDesc").value = item.description || "";
+  $("galEditDrawer").style.display = "";
+}
+
+function renderGallery() {
+  if (!galState) return;
+  const q = galState.queue || [];
+  const res = galState.results || [];
+  const cfg = galState.config || {};
+  const due = galState.due_in;
+
+  $("galLimitsNote").textContent = galState.companion_active
+    ? "Images up to 10 MB, videos up to 10.8 MB in Companion mode. RemiliaNET enforces a 15s cooldown per post; automatic Retry-After backoff preserves your upload quota."
+    : "Images up to 10 MB (JPG/PNG/GIF/WEBP), videos up to 100 MB (MP4/WEBM/MOV). RemiliaNET enforces a 15s cooldown per post.";
+
+  const activePause = galState.paused_reason || (cfg.paused && q.length ? "Batch paused" : "");
+  galShowBanner(activePause, Boolean(galState.paused_reason && /muted|cloudflare|limit|budget/i.test(galState.paused_reason)));
+
+  const nowSec = Date.now() / 1000;
+  let statText = "idle";
+  if (q.length) {
+    if (cfg.paused) statText = `${q.length} paused`;
+    else if (galState.next_post_at > nowSec && q[0] && q[0].has_token) statText = `${q.length} queued · ${Math.ceil(galState.next_post_at - nowSec)}s`;
+    else statText = `${q.length} queued`;
+  } else if (res.length) {
+    const okCount = res.filter(r => r.ok === true && !r.duplicate).length;
+    statText = `${okCount} posted`;
+  }
+  $("galStat").textContent = statText;
+
+  if (document.activeElement !== $("galGap") && !galStaged.length && q.length === 0) $("galGap").value = String(Math.round(cfg.gap || 16));
+  if (document.activeElement !== $("galCtrlGap")) $("galCtrlGap").value = String(Math.round(cfg.gap || 16));
+  $("galCtrlSkipDup").checked = cfg.skip_duplicates !== false;
+
+  const ctrlWrap = $("galControls");
+  ctrlWrap.style.display = q.length ? "" : "none";
+  if (q.length) {
+    $("galQueueCount").textContent = `${q.length} waiting` + (due != null && !cfg.paused && due > 0 ? ` · next in ${Math.ceil(due)}s` : "");
+    $("galPauseBtn").textContent = cfg.paused ? "Resume" : "Pause";
+    const ql = $("galQueueList");
+    ql.textContent = "";
+    q.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "gal-item";
+      const pic = document.createElement("div");
+      pic.className = "gal-pic";
+      if (item.thumb && item.media_type === "image") {
+        const img = document.createElement("img");
+        img.src = item.thumb;
+        pic.appendChild(img);
+      } else {
+        pic.textContent = item.media_type === "video" ? "VID" : "IMG";
+      }
+      const main = document.createElement("div");
+      main.className = "gal-main";
+      const nm = document.createElement("div");
+      nm.className = "gal-name";
+      nm.textContent = item.filename || item.file;
+      const sub = document.createElement("div");
+      sub.className = "gal-sub";
+      const bits = [item.rating.toUpperCase()];
+      if (item.image_type) bits.push(item.image_type);
+      if (item.list_id) bits.push(galListTitle(item.list_id));
+      if (item.tags && item.tags.length) bits.push(item.tags.slice(0, 6).join(", "));
+      sub.textContent = bits.join(" · ");
+      main.append(nm, sub);
+      if (item.error) {
+        const err = document.createElement("div");
+        err.className = "gal-err";
+        err.textContent = item.error;
+        main.appendChild(err);
+      }
+      const acts = document.createElement("div");
+      acts.className = "gal-acts";
+      const badge = document.createElement("span");
+      const waitTill = Math.max(item.retry_at || 0, item.has_token ? (galState.next_post_at || 0) : (galState.upload_retry_at || 0));
+      const rem = Math.max(0, Math.ceil(waitTill - nowSec));
+      if (item.state === "uploading") { badge.className = "gal-badge wait"; badge.textContent = "Uploading…"; }
+      else if (item.state === "posting") { badge.className = "gal-badge wait"; badge.textContent = "Posting…"; }
+      else if (cfg.paused || item.state === "paused") { badge.className = "gal-badge"; badge.textContent = "Paused"; }
+      else if (idx === 0 && rem > 0) { badge.className = "gal-badge wait"; badge.textContent = (item.has_token ? "Cooldown " : "Retry ") + rem + "s"; }
+      else { badge.className = "gal-badge"; badge.textContent = item.has_token ? "Ready" : "Queued"; }
+      acts.appendChild(badge);
+      if (item.state !== "uploading" && item.state !== "posting") {
+        const editB = document.createElement("button");
+        editB.type = "button"; editB.className = "gal-mini"; editB.textContent = "Edit";
+        editB.onclick = () => galOpenEdit(item);
+        acts.appendChild(editB);
+        if (idx > 0) {
+          const topB = document.createElement("button");
+          topB.type = "button"; topB.className = "gal-mini"; topB.textContent = "↑ Top";
+          topB.onclick = () => galItemAction("move", item.id, {to: "top"});
+          acts.appendChild(topB);
+        }
+        const rmB = document.createElement("button");
+        rmB.type = "button"; rmB.className = "gal-mini"; rmB.textContent = "×";
+        rmB.onclick = () => galItemAction("remove", item.id);
+        acts.appendChild(rmB);
+      }
+      row.append(pic, main, acts);
+      ql.appendChild(row);
+    });
+  }
+
+  const resWrap = $("galResultsWrap");
+  resWrap.style.display = res.length ? "" : "none";
+  if (res.length) {
+    const failedCount = res.filter(r => r.ok !== true).length;
+    $("galRetryFailedBtn").style.display = res.some(r => r.can_retry) ? "" : "none";
+    $("galResCount").textContent = `${res.length} item${res.length === 1 ? "" : "s"}` + (failedCount ? ` · ${failedCount} failed` : "");
+    const rl = $("galResultsList");
+    rl.textContent = "";
+    for (const r of res) {
+      const row = document.createElement("div");
+      row.className = "gal-item";
+      const pic = document.createElement("div");
+      pic.className = "gal-pic";
+      if (r.thumb && r.media_type === "image") {
+        const img = document.createElement("img");
+        img.src = r.thumb;
+        pic.appendChild(img);
+      } else {
+        pic.textContent = r.ok === true ? "OK" : (r.media_type === "video" ? "VID" : "ERR");
+      }
+      const main = document.createElement("div");
+      main.className = "gal-main";
+      const nm = document.createElement("div");
+      nm.className = "gal-name";
+      nm.textContent = r.filename || "item";
+      main.appendChild(nm);
+      if (r.tags && r.tags.length) {
+        const sub = document.createElement("div");
+        sub.className = "gal-sub";
+        sub.textContent = r.tags.slice(0, 6).join(", ");
+        main.appendChild(sub);
+      }
+      if (r.error) {
+        const err = document.createElement("div");
+        err.className = "gal-err";
+        err.textContent = r.error;
+        main.appendChild(err);
+      }
+      const acts = document.createElement("div");
+      acts.className = "gal-acts";
+      const badge = document.createElement("span");
+      if (r.ok === true && r.duplicate) { badge.className = "gal-badge"; badge.textContent = "Duplicate"; }
+      else if (r.ok === true) { badge.className = "gal-badge ok"; badge.textContent = "Posted"; }
+      else if (r.ok === null) { badge.className = "gal-badge wait"; badge.textContent = "Uncertain"; }
+      else { badge.className = "gal-badge bad"; badge.textContent = "Failed"; }
+      acts.appendChild(badge);
+      if (r.post_id) {
+        const link = document.createElement("a");
+        link.className = "gal-mini";
+        link.href = `https://www.remilia.net/db/posts/${r.post_id}`;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = `#${r.post_id} ↗`;
+        acts.appendChild(link);
+      }
+      if (r.can_retry) {
+        const ret = document.createElement("button");
+        ret.type = "button"; ret.className = "gal-mini"; ret.textContent = "Retry";
+        ret.onclick = () => galItemAction("retry", r.id);
+        acts.appendChild(ret);
+      }
+      const rm = document.createElement("button");
+      rm.type = "button"; rm.className = "gal-mini"; rm.textContent = "×";
+      rm.onclick = () => galItemAction("remove", r.id);
+      acts.appendChild(rm);
+      row.append(pic, main, acts);
+      rl.appendChild(row);
+    }
+  }
+}
+
+async function loadGallery() {
+  const seq = ++galLoadSeq;
+  try {
+    const r = await fetch("/api/gallery", {cache: "no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    if (seq !== galLoadSeq) return;
+    galState = d;
+    galFetchedAt = Date.now() / 1000;
+    renderGallery();
+  } catch {}
+}
+
+async function galControl(payload) {
+  try {
+    const d = await post("/api/gallery/control", payload);
+    if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
+  } catch (e) { galShowBanner("Gallery action failed (" + e.message + ")", true); }
+}
+
+async function galItemAction(op, id, extra) {
+  try {
+    const d = await post("/api/gallery/item", {op, id, ...(extra || {})});
+    if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
+  } catch (e) { galShowBanner("Could not update item (" + e.message + ")", true); }
+}
+
+async function galQueueBatch() {
+  if ($("galTagIn").value.trim()) { galAddTagsFromText($("galTagIn").value); $("galTagIn").value = ""; }
+  const valid = galStaged.filter(s => !s.err);
+  if (!valid.length) return;
+  const btn = $("galSubmitBtn");
+  const prog = $("galStageProg");
+  btn.disabled = true;
+  galShowBanner("", false);
+  const uploaded = [];
+  try {
+    for (let i = 0; i < valid.length; i++) {
+      const s = valid[i];
+      prog.textContent = `Uploading ${i + 1}/${valid.length}: ${s.file.name}…`;
+      const r = await fetch("/api/gallery/attach", {
+        method: "POST",
+        headers: {"Content-Type": s.file.type, "X-Filename": encodeURIComponent(s.file.name)},
+        body: s.file,
+      });
+      if (!r.ok) {
+        let msg = `HTTP ${r.status}`;
+        if (r.status === 409) msg = "Sign in to RemiliaNET first";
+        else if (r.status === 413) msg = `${s.file.name} is too large`;
+        else if (r.status === 429) msg = "Gallery staging limit reached (clear old items first)";
+        throw new Error(msg);
+      }
+      const res = await r.json();
+      uploaded.push({
+        file: res.id,
+        filename: s.file.name,
+        rating: $("galRating").value,
+        image_type: $("galImgType").value,
+        tags: [...galTags],
+        source: $("galSource").value.trim(),
+        description: $("galDesc").value.trim(),
+        list_id: $("galListSel").value ? Number($("galListSel").value) : null,
+      });
+    }
+    prog.textContent = `Queuing ${uploaded.length} post${uploaded.length === 1 ? "" : "s"}…`;
+    const gapVal = Math.max(5, Math.min(300, Number($("galGap").value) || 16));
+    const d = await post("/api/gallery/queue", {
+      items: uploaded,
+      gap: gapVal,
+      skip_duplicates: $("galSkipDup").checked,
+      unpause: true,
+    });
+    if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
+    galClearStaged();
+    prog.textContent = `Queued ${uploaded.length}!`;
+    setTimeout(() => { if (prog.textContent.startsWith("Queued ")) prog.textContent = ""; }, 4000);
+  } catch (e) {
+    prog.textContent = "";
+    galShowBanner("Batch upload stopped: " + e.message, true);
+    btn.disabled = false;
+  }
+}
+
+(() => {
+  const drop = $("galDrop"), fin = $("galFileInput");
+  if (!drop || !fin) return;
+  drop.onclick = () => fin.click();
+  drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fin.click(); } };
+  $("galPickBtn").onclick = () => fin.click();
+  $("galClearSelBtn").onclick = galClearStaged;
+  fin.onchange = () => { galAddFiles(fin.files); fin.value = ""; };
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("drag"); };
+  drop.ondragleave = () => drop.classList.remove("drag");
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove("drag"); galAddFiles(e.dataTransfer.files); };
+
+  const tagIn = $("galTagIn");
+  tagIn.onkeydown = e => {
+    if (e.key === "Enter" || e.key === ",") {
+      e.preventDefault();
+      galAddTagsFromText(tagIn.value);
+      tagIn.value = "";
+      $("galTagSuggest").classList.remove("open");
+    }
+  };
+  tagIn.oninput = () => {
+    if (tagIn.value.includes(",")) {
+      const parts = tagIn.value.split(",");
+      tagIn.value = parts.pop() || "";
+      galAddTagsFromText(parts.join(" "));
+    }
+    clearTimeout(galSuggestTimer);
+    const val = tagIn.value.trim();
+    galSuggestTimer = setTimeout(() => galFetchTagSuggest(val), 250);
+  };
+  tagIn.onblur = () => setTimeout(() => $("galTagSuggest").classList.remove("open"), 150);
+
+  $("galSubmitBtn").onclick = galQueueBatch;
+  $("galRefreshListsBtn").onclick = () => loadGalleryLists(true);
+  $("galNewListBtn").onclick = () => { $("galNewListBar").style.display = "flex"; $("galNewListTitle").focus(); };
+  $("galNewListCancel").onclick = () => { $("galNewListBar").style.display = "none"; };
+  $("galNewListSave").onclick = async () => {
+    const title = $("galNewListTitle").value.trim();
+    if (!title) return;
+    try {
+      const d = await post("/api/gallery/list", {title, is_private: $("galNewListPriv").checked});
+      if (Array.isArray(d.lists)) { galLists = d.lists; galFillListSelects(); }
+      else await loadGalleryLists(true);
+      if (d.list && d.list.id) $("galListSel").value = String(d.list.id);
+      $("galNewListTitle").value = "";
+      $("galNewListBar").style.display = "none";
+    } catch (e) { galShowBanner("Could not create list (" + e.message + ")", true); }
+  };
+
+  $("galPauseBtn").onclick = () => galControl({paused: !(galState && galState.config && galState.config.paused)});
+  $("galCtrlGap").onchange = () => galControl({gap: Number($("galCtrlGap").value) || 16});
+  $("galCtrlSkipDup").onchange = () => galControl({skip_duplicates: $("galCtrlSkipDup").checked});
+  $("galClearQueueBtn").onclick = () => galControl({op: "clear_queue"});
+  $("galRetryFailedBtn").onclick = () => galControl({op: "retry_failed"});
+  $("galClearDoneBtn").onclick = () => galControl({op: "clear_done"});
+  $("galClearResBtn").onclick = () => galControl({op: "clear_results"});
+
+  $("galEditCancel").onclick = () => { $("galEditDrawer").style.display = "none"; galEditId = null; };
+  $("galEditSave").onclick = async () => {
+    if (!galEditId) return;
+    await galItemAction("edit", galEditId, {
+      rating: $("galEditRating").value,
+      image_type: $("galEditImgType").value,
+      list_id: $("galEditList").value ? Number($("galEditList").value) : null,
+      source: $("galEditSource").value.trim(),
+      description: $("galEditDesc").value.trim(),
+      tags: $("galEditTags").value,
+    });
+    $("galEditDrawer").style.display = "none";
+    galEditId = null;
+  };
+
+  loadGallery();
+  loadGalleryLists(false);
+  setInterval(() => {
+    if (galState && galState.queue && galState.queue.length && !(galState.config && galState.config.paused)) renderGallery();
+  }, 1000);
+})();
 </script>
 </body>
 </html>

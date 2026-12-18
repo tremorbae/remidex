@@ -11,6 +11,7 @@ from remidex.core import (
     APP_DIR,
     COOKIES_FILE,
     FEED_US_FILE,
+    GALLERY_QUEUE_FILE,
     GAME_FILE,
     LOGIN_HELP,
     LOOKING_FILE,
@@ -43,6 +44,12 @@ from remidex.social import (
 from remidex.beetle import CLAIM_FILE, claim_now, claims_waiting, play_beetleboy
 from remidex.chat import CHAT_OUT_FILE, chat_waiting, send_chat, sync_chat
 from remidex.craft import beetlecraft
+from remidex.gallery import (
+    clean_orphaned_gallery_files,
+    gallery_due_in,
+    gallery_waiting,
+    process_gallery,
+)
 from remidex.browser import Site, sign_in_from_dashboard
 
 
@@ -69,19 +76,21 @@ def peek_state(path=None):
     return _STATES[path][1]
 
 
-def next_tasks(state, settings):
+def next_tasks(state, settings, gallery_path=None):
     """When each thing the bot does is next due ({name: time}): the next poke slot, the claims and hunts check, the
-    craft check, who's poked or viewed you, and friend requests to accept. A time in the past means due now."""
+    craft check, who's poked or viewed you, friend requests to accept, and Gallery uploads. A time in the past means due now."""
     num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0  # noqa: E731
     tasks = {"claims": num(state.get("beetle_check_at")), "craft": num(state.get("craft_check_at")), "news": num(state.get("views_check_at"))}
     if settings["pokes"] or settings["friend_requests"]:
         tasks["poke"] = num(state.get("next_slot_at"))
     if settings["friend_requests"]:
         tasks["friends"] = num(state.get("accept_check_at"))
+    if (gd := gallery_due_in(gallery_path)) is not None:
+        tasks["gallery"] = time.time() + gd
     return tasks
 
 
-TASK_NAMES = {"poke": "Next poke", "claims": "Claims and hunts check", "news": "Check who's poked or viewed you", "craft": "Craft check", "friends": "Accept friend requests"}
+TASK_NAMES = {"poke": "Next poke", "claims": "Claims and hunts check", "news": "Check who's poked or viewed you", "craft": "Craft check", "friends": "Accept friend requests", "gallery": "Gallery upload"}
 _REPORTED = {"doing": None, "at": 0}
 
 
@@ -148,6 +157,8 @@ def wait_and_watch(site, state, seconds):
             claim_now(site, state)
         if chat_waiting():
             send_chat(site, state)
+        if (gd := gallery_due_in()) is not None and gd <= 0:
+            process_gallery(site, state)
         sync_game(site, state)
         sync_chat(site)
         if changed(FEED_US_FILE):
@@ -222,13 +233,16 @@ def chrome_session(state, settings):
             claim_now(site, state)
         if chat_waiting():
             send_chat(site, state)
+        if (gd := gallery_due_in()) is not None and gd <= 0:
+            report(state, settings, "Posting to Gallery")
+            process_gallery(site, state)
         while True:
             keep_history()
             settings = current_settings()
             now = time.time()
             tasks = next_tasks(state, settings)
             edited = changed(OVERRIDES_FILE)  # something picked on the dashboard
-            wanted = edited or someone_looking() or profile_edit_waiting() or chat_waiting() or claims_waiting()
+            wanted = edited or someone_looking() or profile_edit_waiting() or chat_waiting() or claims_waiting() or gallery_waiting()
             viewing = settings["view_profiles"] and state.get("handle") and not viewed
             if not settings.get("always_on") and LOOKING_FILE.exists() and not someone_looking():
                 log("App closed in browser; stopping bot round.")
@@ -246,7 +260,13 @@ def chrome_session(state, settings):
                 if not relay.active():
                     site.save_cookies()
                 continue
-            if (first or edited or any(t <= now for k, t in tasks.items() if k != "poke")) and now - last_react >= TICK:
+            if (gd := gallery_due_in()) is not None and gd <= 0:
+                report(state, settings, "Posting to Gallery")
+                process_gallery(site, state)
+                if not relay.active():
+                    site.save_cookies()
+                continue
+            if (first or edited or any(t <= now for k, t in tasks.items() if k not in ("poke", "gallery"))) and now - last_react >= TICK:
                 first, last_react = False, now
                 react(site, state, settings)
                 continue
@@ -261,15 +281,16 @@ def chrome_session(state, settings):
                 elif now >= views_until:
                     viewed = True
             report(state, settings, "Waiting")
-            poke_wait = max(0.05, tasks["poke"] - now) if "poke" in tasks else TICK
-            wait_and_watch(site, state, min(TICK, poke_wait))
+            soonest = [v - now for k, v in tasks.items() if k in ("poke", "gallery")]
+            next_wait = max(0.05, min(soonest)) if soonest else TICK
+            wait_and_watch(site, state, min(TICK, next_wait))
     finally:
         site.close()
 
 
-def chrome_due_in(state, settings):
+def chrome_due_in(state, settings, gallery_path=None):
     """Seconds until the next round: when the first thing is due, but not before the rest after the last round is over."""
-    due = min(next_tasks(state, settings).values())
+    due = min(next_tasks(state, settings, gallery_path=gallery_path).values())
     rest = state.get("rest_until")
     rest = rest if isinstance(rest, (int, float)) and not isinstance(rest, bool) else 0
     return max(due, rest) - time.time()
@@ -313,11 +334,11 @@ def round_wanted(home):
     rest_until = rest_until if isinstance(rest_until, (int, float)) and not isinstance(rest_until, bool) else 0
     in_error_rest = latest.get("rounds_failed", 0) > 0 and time.time() < rest_until
     woken = [profile_edit_waiting(where(PROFILE_EDIT_FILE)), chat_waiting(where(CHAT_OUT_FILE)),
-             changed(where(OVERRIDES_FILE)), claims_waiting(where(CLAIM_FILE))]  # (all asked, so none is missed)
+             changed(where(OVERRIDES_FILE)), claims_waiting(where(CLAIM_FILE)), gallery_waiting(where(GALLERY_QUEUE_FILE))]  # (all asked, so none is missed)
     if in_error_rest:
         return any(woken)
     woken.append(someone_looking(where(LOOKING_FILE)))
-    return chrome_due_in(latest, settings) <= 0 or any(woken)
+    return chrome_due_in(latest, settings, gallery_path=where(GALLERY_QUEUE_FILE)) <= 0 or any(woken)
 
 
 def _clean_orphaned_chat_files():
@@ -341,6 +362,7 @@ def run_round():
     then the rest after it (see chrome_due_in). After a round that failed, the next starts in a minute; after two in a
     row, after the usual rest. (They're counted in the state: each round is a program of its own.)"""
     _clean_orphaned_chat_files()
+    clean_orphaned_gallery_files()
     state = read_json(STATE_FILE)
     bind_state(state)
     try:

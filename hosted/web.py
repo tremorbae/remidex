@@ -1596,7 +1596,7 @@ class RelayHub:
 
     def call(self, req):
         handle = str(req.get("handle") or "").strip().lower()
-        timeout = min(max(float(req.get("timeout") or 30), 1.0), 60.0)
+        timeout = min(max(float(req.get("timeout") or 30), 1.0), 125.0)
         with self.lock:
             bucket = list((self.streams.get(handle) or {}).values())
         if not bucket:

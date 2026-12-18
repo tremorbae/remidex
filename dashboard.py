@@ -24,6 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -60,6 +61,8 @@ ACHIEVEMENT = re.compile(r"^/achievement/(\d{1,4})$")
 VIEWER = re.compile(r"^/viewer/([A-Za-z0-9_]{1,40})$")
 PIC = re.compile(r"^/rpic\?u=([^&]+)$")
 MEDIA = re.compile(r"^/rmedia/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")  # a video from RemiliaNET's chat
+GALLERY_ART = re.compile(r"^/gallery-art/([0-9a-f]{24}\.(?:jpg|png|gif|webp|mp4|webm|mov))\Z")
+GALLERY_TAGS_REQ = re.compile(r"^/api/gallery/tags\?q=([^&]*)$")
 MENTION = re.compile(r"^/api/mention\?q=([A-Za-z0-9_]{1,24})$")  # what's typed after a "~" in the chat box
 SITE_MEDIA = re.compile(r"^/media/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
 TROPHY_ICON = re.compile(r"^/trophy/(\d{1,7})$")
@@ -438,6 +441,221 @@ def chat_request(request):
         return None
     return {"id": secrets.token_hex(8), "text": text.strip(), "reply_to": reply_to, "asked_at": time.time(),
             "files": [{"name": n, "label": "the video" if n in videos else "a picture"} for n in names]}
+
+
+GALLERY_TYPES = bot.GALLERY_TYPES
+GALLERY_EXT_MIME = {ext: mime for mime, (ext, _) in GALLERY_TYPES.items()}
+GALLERY_FILE_MAX_RELAY = bot.GALLERY_FILE_MAX_RELAY
+
+
+def _unlink_unreferenced_gallery_file(doc, filename):
+    if not (isinstance(filename, str) and bot.GALLERY_FILE_NAME.match(filename)):
+        return
+    if any(q.get("file") == filename for q in doc.get("queue") or []):
+        return
+    if any(r.get("file") == filename for r in (doc.get("results") or {}).values()):
+        return
+    (bot.GALLERY_FILES / filename).unlink(missing_ok=True)
+
+
+def _sanitize_gallery_tags(raw, media_type="image", image_type=""):
+    if isinstance(raw, list):
+        return bot.normalize_gallery_tags([str(x)[:120] for x in raw[:100] if isinstance(x, str)], media_type=media_type, image_type=image_type)
+    if isinstance(raw, str):
+        return bot.normalize_gallery_tags(raw[:4000], media_type=media_type, image_type=image_type)
+    return bot.normalize_gallery_tags([], media_type=media_type, image_type=image_type)
+
+
+def _sanitize_gallery_item(raw, default_skip=True):
+    if not isinstance(raw, dict):
+        return None
+    f = raw.get("file")
+    if not (isinstance(f, str) and bot.GALLERY_FILE_NAME.match(f) and (bot.GALLERY_FILES / f).is_file()):
+        return None
+    media_type = "video" if f.endswith((".mp4", ".webm", ".mov")) else "image"
+    image_type = raw.get("image_type") if (media_type == "image" and raw.get("image_type") in bot.VALID_IMAGE_TYPES) else ""
+    rating = raw.get("rating") if raw.get("rating") in bot.VALID_RATINGS else "s"
+    source = str(raw.get("source") or "").strip()[:500]
+    desc = str(raw.get("description") or "").strip()[:2000]
+    filename = Path(str(raw.get("filename") or f)).name.strip()[:180] or f
+    raw_list_id = raw.get("list_id")
+    list_id = raw_list_id if (type(raw_list_id) is int and raw_list_id > 0) else None
+    skip_dups = raw.get("skip_duplicates")
+    if not isinstance(skip_dups, bool):
+        skip_dups = bool(default_skip)
+    tags = _sanitize_gallery_tags(raw.get("tags"), media_type=media_type, image_type=image_type)
+    return {
+        "id": secrets.token_hex(8),
+        "file": f,
+        "filename": filename,
+        "media_type": media_type,
+        "image_type": image_type,
+        "rating": rating,
+        "tags": tags,
+        "source": source,
+        "description": desc,
+        "list_id": list_id,
+        "skip_duplicates": skip_dups,
+        "upload_id": str(uuid.uuid4()),
+        "upload_token": None,
+        "dupe_checked": False,
+        "state": "queued",
+        "attempts": 0,
+        "retry_at": 0.0,
+        "error": None,
+        "added_at": time.time(),
+    }
+
+
+def gallery_view():
+    """Returns current RemiliaDB Gallery batch queue, cooldown state, and recent results for the dashboard."""
+    doc = bot.load_gallery_queue()
+    companion = relay.active()
+    queue = [{
+        "id": q["id"],
+        "filename": q.get("filename") or q["file"],
+        "file": q["file"],
+        "thumb": f"/gallery-art/{q['file']}" if bot.GALLERY_FILE_NAME.match(q.get("file") or "") else None,
+        "media_type": q.get("media_type") or "image",
+        "image_type": q.get("image_type") or "",
+        "rating": q.get("rating") if q.get("rating") in bot.VALID_RATINGS else "s",
+        "tags": list(q.get("tags") or []),
+        "source": q.get("source") or "",
+        "description": q.get("description") or "",
+        "list_id": q.get("list_id"),
+        "skip_duplicates": bool(q.get("skip_duplicates", doc["config"]["skip_duplicates"])),
+        "state": q.get("state") or "queued",
+        "error": q.get("error"),
+        "retry_at": q.get("retry_at") or 0.0,
+        "has_token": bool(q.get("upload_token")),
+        "added_at": q.get("added_at") or 0.0,
+    } for q in doc["queue"]]
+    results = []
+    for r in reversed(list(doc["results"].values())[-60:]):
+        fname = r.get("file")
+        kept = bool(isinstance(fname, str) and bot.GALLERY_FILE_NAME.match(fname) and (bot.GALLERY_FILES / fname).is_file())
+        results.append({
+            "id": r.get("id") or "",
+            "filename": r.get("filename") or fname or "item",
+            "file": fname if kept else None,
+            "thumb": f"/gallery-art/{fname}" if kept else None,
+            "can_retry": kept and r.get("ok") is not True,
+            "media_type": r.get("media_type") or "image",
+            "image_type": r.get("image_type") or "",
+            "rating": r.get("rating") or "s",
+            "tags": list(r.get("tags") or []),
+            "source": r.get("source") or "",
+            "description": r.get("description") or "",
+            "ok": r.get("ok"),
+            "duplicate": bool(r.get("duplicate")),
+            "post_id": r.get("post_id"),
+            "list_id": r.get("list_id"),
+            "error": r.get("error"),
+            "at": r.get("at") or 0.0,
+        })
+    return {
+        "config": doc["config"],
+        "next_post_at": doc["next_post_at"],
+        "upload_retry_at": doc["upload_retry_at"],
+        "due_in": bot.gallery_due_in(),
+        "paused_reason": doc["paused_reason"],
+        "companion_active": companion,
+        "max_upload_bytes": GALLERY_FILE_MAX_RELAY if companion else 100 * 1024 * 1024,
+        "max_image_bytes": 10 * 1024 * 1024,
+        "queue": queue,
+        "results": results,
+    }
+
+
+def gallery_art(name):
+    """Serves a staged image or video thumbnail from GALLERY_FILES safely."""
+    if not bot.GALLERY_FILE_NAME.match(name):
+        return None
+    data = _read_bytes_safe(bot.GALLERY_FILES / name)
+    if not data or _looks_like_html(data):
+        return None
+    ext = Path(name).suffix.lower()
+    kind = image_type(data) or GALLERY_EXT_MIME.get(ext)
+    if kind == "image/svg+xml":
+        return None
+    return (data, kind) if kind else None
+
+
+def _gallery_owner_id():
+    uid = bot.read_json(bot.DASH_DIR / "look.json").get("userId")
+    if isinstance(uid, (str, int)) and str(uid).strip():
+        return str(uid).strip()
+    _, user = my_profile()
+    if isinstance(user, dict):
+        for k in ("id", "userId", "user_id"):
+            v = user.get(k)
+            if isinstance(v, (str, int)) and str(v).strip():
+                return str(v).strip()
+    return None
+
+
+def gallery_tags_search(prefix):
+    """Searches RemiliaDB Gallery tag autocomplete for prefix (cached 60s)."""
+    q = re.sub(r"\s+", "_", str(prefix or "").strip().lstrip("#@!%"))[:64]
+    if not q or browser.signed_out():
+        return []
+    key = q.lower()
+    with _cache_lock:
+        hit = _gallery_tags_cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    query = urllib.parse.urlencode({"prefix": q, "post_id": 0, "exclude": ""})
+    st, _, data = browser.Site().api_full("GET", f"/booru/tag_autocomplete?{query}", timeout=10)
+    if st != 200:
+        return []
+    raw_list = data if isinstance(data, list) else (data.get("tags") or data.get("result") or [] if isinstance(data, dict) else [])
+    tags = []
+    for t in listed(raw_list):
+        if isinstance(t, dict):
+            name = t.get("name") or t.get("tag") or t.get("tag_name") or t.get("label")
+            if isinstance(name, str) and name.strip():
+                tags.append({"name": name.strip(), "category": t.get("category") or "general", "count": t.get("count")})
+        elif isinstance(t, str) and t.strip():
+            tags.append({"name": t.strip(), "category": "general", "count": None})
+        if len(tags) >= 20:
+            break
+    with _cache_lock:
+        if len(_gallery_tags_cache) > 300:
+            _gallery_tags_cache.clear()
+        _gallery_tags_cache[key] = (time.time(), tags)
+    return tags
+
+
+def gallery_lists(fresh=False):
+    """Fetches the signed-in user's RemiliaDB Gallery lists (cached 60s unless fresh)."""
+    owner_id = _gallery_owner_id()
+    if browser.signed_out():
+        return {"lists": [], "error": "Sign in to load your Gallery lists"}
+    if not owner_id:
+        return {"lists": [], "error": None}
+    with _cache_lock:
+        hit = None if fresh else _gallery_lists_cache.get(owner_id)
+    if hit and time.time() - hit[0] < 60:
+        return {"lists": hit[1], "error": None}
+    query = urllib.parse.urlencode({"owner_id": owner_id})
+    st, _, data = browser.Site().api_full("GET", f"/booru/lists/by_owner?{query}", timeout=10)
+    if st != 200:
+        return {"lists": [], "error": "Could not load Gallery lists"}
+    raw_lists = data if isinstance(data, list) else (data.get("lists") or data.get("result") or [] if isinstance(data, dict) else [])
+    out = []
+    for item in listed(raw_lists):
+        if isinstance(item, dict) and type(item.get("id")) is int and isinstance(item.get("title"), str):
+            out.append({
+                "id": item["id"],
+                "title": item["title"],
+                "is_private": bool(item.get("is_private")),
+                "post_count": item.get("post_count"),
+            })
+    with _cache_lock:
+        if len(_gallery_lists_cache) > 50:
+            _gallery_lists_cache.clear()
+        _gallery_lists_cache[owner_id] = (time.time(), out)
+    return {"lists": out, "error": None}
 
 
 _mentions = {}  # what was typed -> (when, the people found): RemiliaNET's user search, reused for a minute
@@ -1274,6 +1492,9 @@ _sign_in = {"running": False, "step": None, "error": None, "attempt": None, "sto
 _sign_in_lock = threading.Lock()
 _sign_in_pipe_lock = threading.Lock()
 _chat_attach_lock = threading.Lock()
+_gallery_attach_lock = threading.Lock()
+_gallery_tags_cache = {}
+_gallery_lists_cache = {}
 
 
 def _invalidate_status():
@@ -1413,7 +1634,7 @@ def live_version():
     of that does, so the page can update the moment something happens."""
     files = [LOG_FILE, bot.GAME_FILE, bot.STATE_FILE, bot.OVERRIDES_FILE, bot.STATUS_FILE, bot.CRAFT_NOW_FILE, bot.FEED_US_FILE, bot.CRAFT_STATS_FILE, bot.REMOVED_FILE,
              bot.PROFILE_EDIT_FILE, bot.CLAIM_FILE, bot.MY_ACHIEVEMENTS_FILE, bot.MY_PROFILE_FILE, bot.REMILIA_FEED_FILE, bot.CHAT_FILE, bot.CHAT_OUT_FILE,
-             bot.DASH_DIR / "look.json", bot.DASH_DIR / "social.json", bot.DASH_DIR / "views.json", bot.DASH_DIR / "quests.json"]
+             bot.GALLERY_QUEUE_FILE, bot.DASH_DIR / "look.json", bot.DASH_DIR / "social.json", bot.DASH_DIR / "views.json", bot.DASH_DIR / "quests.json"]
     return tuple(bot.stamp(f) for f in files)
 
 
@@ -1810,6 +2031,14 @@ class Handler(BaseHTTPRequestHandler):
             body, kind = json.dumps(export_backup(), indent=2).encode(), "application/json"
         elif self.path == "/api/chat":
             body, kind = json.dumps(chat_view()).encode(), "application/json"
+        elif self.path == "/api/gallery":
+            body, kind = json.dumps(gallery_view()).encode(), "application/json"
+        elif gtag := GALLERY_TAGS_REQ.match(self.path):
+            body, kind = json.dumps({"tags": gallery_tags_search(urllib.parse.unquote(gtag[1]))}).encode(), "application/json"
+        elif self.path in ("/api/gallery/lists", "/api/gallery/lists?fresh=1"):
+            body, kind = json.dumps(gallery_lists(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
+        elif (gart := GALLERY_ART.match(self.path)) and (found := gallery_art(gart[1])):
+            (body, kind), cache = found, "max-age=3600"
         elif media := MEDIA.match(self.path):
             self.relay_media(media[1])
             return
@@ -1914,18 +2143,31 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         origin_parts = urllib.parse.urlsplit(origin) if origin else None
         origin_ok = not origin or (origin_parts.scheme in ("http", "https") and origin_parts.netloc.lower() in {n.lower() for n in NAMES})
-        attaching = self.path == "/api/chat/attach"  # (the file itself, sent as its own type: see chat_attach)
+        attaching = self.path in ("/api/chat/attach", "/api/gallery/attach")
         ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        allowed_attach = ct in (GALLERY_TYPES if self.path == "/api/gallery/attach" else CHAT_TYPES)
         if (self.path not in ("/api/switch", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
-                              "/api/claim", "/api/restore", "/api/chat/attach", "/api/chat/send", "/api/chat/react", "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
-                or (ct not in CHAT_TYPES if attaching else ct != "application/json") or not origin_ok):
+                              "/api/claim", "/api/restore", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
+                              "/api/gallery/attach", "/api/gallery/queue", "/api/gallery/item", "/api/gallery/control", "/api/gallery/list",
+                              "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
+                or (not allowed_attach if attaching else ct != "application/json") or not origin_ok):
             self.send_error(403)
             return
         if attaching:
-            self.chat_attach()
+            if self.path == "/api/gallery/attach":
+                self.gallery_attach()
+            else:
+                self.chat_attach()
             return
-        try:  # (a bio can be 244 emoji, a chat message 4,000 characters, a backup up to 2 MB)
-            limit = 2_000_000 if self.path == "/api/restore" else 60000 if self.path == "/api/chat/send" else 4000
+        try:  # (a bio can be 244 emoji, a chat message 4,000 characters, a backup up to 2 MB, a gallery batch up to 512 KB)
+            if self.path == "/api/restore":
+                limit = 2_000_000
+            elif self.path == "/api/gallery/queue":
+                limit = 512_000
+            elif self.path in ("/api/chat/send", "/api/gallery/item"):
+                limit = 60000
+            else:
+                limit = 4000
             size = int(self.headers.get("Content-Length") or 0)
             if size < 0 or size > limit:
                 self.send_error(413 if size > limit else 400)
@@ -1957,6 +2199,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path in ("/api/chat/send", "/api/chat/react"):
             self.chat_send(request)
+            return
+        if self.path.startswith("/api/gallery/"):
+            self.gallery_post(request)
             return
         if self.path in ("/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop"):
             self.sign_in(request)
@@ -2149,6 +2394,325 @@ class Handler(BaseHTTPRequestHandler):
                 return
             bot.write_json(bot.CHAT_OUT_FILE, {**out, "queue": queue + [item]})
         self.answer_json({"id": item["id"]})
+
+    def gallery_attach(self):
+        """POST /api/gallery/attach with raw image/video bytes; stores in GALLERY_FILES and returns {"id", "media_type", "size", "thumb"}."""
+        if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+            self.send_error(409)
+            return
+        ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        ext, most = GALLERY_TYPES[ct]
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = 0
+        if not 0 < size <= most * 1024 * 1024:
+            self.send_error(413 if size else 400)
+            return
+        if relay.active() and size > GALLERY_FILE_MAX_RELAY:
+            self.send_error(413, "Companion mode currently supports uploads up to 10.8 MB")
+            return
+        bot.clean_orphaned_gallery_files()
+        bot.GALLERY_FILES.mkdir(parents=True, exist_ok=True)
+        with _gallery_attach_lock:
+            now = time.time()
+            total_bytes = 0
+            file_count = 0
+            for existing in list(bot.GALLERY_FILES.iterdir()):
+                try:
+                    st = existing.stat()
+                    if existing.name.endswith(".part") and now - st.st_mtime > 3600:
+                        existing.unlink(missing_ok=True)
+                        continue
+                    file_count += 1
+                    total_bytes += st.st_size
+                except OSError:
+                    pass
+            if file_count >= bot.GALLERY_FILES_MAX or total_bytes + size > bot.GALLERY_DISK_CAP:
+                self.send_error(429)
+                return
+            name = secrets.token_hex(12) + ext
+            part = bot.GALLERY_FILES / f"{name}.part"
+            part.touch()
+        left = size
+        head = bytearray()
+        try:
+            with open(part, "wb") as f:
+                while left and (chunk := self.rfile.read(min(left, 1 << 20))):
+                    if len(head) < 512:
+                        head.extend(chunk[: 512 - len(head)])
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left or _looks_like_html(bytes(head)):
+                part.unlink(missing_ok=True)
+                self.send_error(400)
+                return
+            if ct.startswith("image/") and image_type(bytes(head)) not in bot.GALLERY_IMAGE_TYPES:
+                part.unlink(missing_ok=True)
+                self.send_error(400)
+                return
+            part.rename(bot.GALLERY_FILES / name)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+        raw_fn = urllib.parse.unquote(self.headers.get("X-Filename") or "").strip()
+        filename = Path(raw_fn).name[:180] if raw_fn else name
+        self.answer_json({
+            "id": name,
+            "filename": filename,
+            "media_type": "video" if ct.startswith("video/") else "image",
+            "size": size,
+            "thumb": f"/gallery-art/{name}",
+        })
+
+    def gallery_post(self, request):
+        """Handles Gallery batch queue creation, per-item edits/retries/removals, batch controls, and list creation."""
+        if self.path == "/api/gallery/list":
+            if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+                self.send_error(409)
+                return
+            title = str(request.get("title") or "").strip()
+            is_private = request.get("is_private")
+            if not (1 <= len(title) <= 100) or (is_private is not None and not isinstance(is_private, bool)):
+                self.send_error(400)
+                return
+            st, _, data = browser.Site().signed_api_full("POST", "/booru/lists", {"title": title, "is_private": bool(is_private)}, timeout=20)
+            if st not in (200, 201) or not isinstance(data, dict):
+                self.send_error(st if 400 <= st < 500 else 502)
+                return
+            with _cache_lock:
+                _gallery_lists_cache.clear()
+            list_id = data.get("id") or data.get("list_id")
+            if list_id is None and isinstance(data.get("list"), dict):
+                list_id = data["list"].get("id")
+            self.answer_json({
+                "ok": True,
+                "list": {"id": list_id, "title": title, "is_private": bool(is_private)},
+                "lists": gallery_lists(fresh=True)["lists"],
+            })
+            return
+
+        if self.path == "/api/gallery/queue":
+            if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+                self.send_error(409)
+                return
+            raw_items = request.get("items")
+            if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= bot.GALLERY_QUEUE_MAX):
+                self.send_error(400)
+                return
+            with bot.editing(bot.GALLERY_QUEUE_FILE):
+                doc = bot.load_gallery_queue()
+                if "gap" in request:
+                    raw_gap = request.get("gap")
+                    if not isinstance(raw_gap, (int, float)) or isinstance(raw_gap, bool):
+                        self.send_error(400)
+                        return
+                    doc["config"]["gap"] = bot.clamp_gap(raw_gap)
+                if "skip_duplicates" in request:
+                    if not isinstance(request.get("skip_duplicates"), bool):
+                        self.send_error(400)
+                        return
+                    doc["config"]["skip_duplicates"] = request["skip_duplicates"]
+                existing_files = {q.get("file") for q in doc["queue"]}
+                added = []
+                for raw in raw_items:
+                    item = _sanitize_gallery_item(raw, default_skip=doc["config"]["skip_duplicates"])
+                    if not item or item["file"] in existing_files:
+                        self.send_error(400)
+                        return
+                    existing_files.add(item["file"])
+                    added.append(item)
+                if len(doc["queue"]) + len(added) > bot.GALLERY_QUEUE_MAX:
+                    self.send_error(429)
+                    return
+                doc["queue"].extend(added)
+                if isinstance(request.get("paused"), bool):
+                    doc["config"]["paused"] = request["paused"]
+                elif request.get("unpause", True):
+                    doc["config"]["paused"] = False
+                    doc["paused_reason"] = None
+                bot.write_json(bot.GALLERY_QUEUE_FILE, doc)
+            _invalidate_status()
+            self.answer_json({"ok": True, "added": len(added), "gallery": gallery_view()})
+            return
+
+        if self.path == "/api/gallery/item":
+            op, item_id = request.get("op"), request.get("id")
+            if op not in ("edit", "remove", "retry", "move") or not isinstance(item_id, str) or not item_id:
+                self.send_error(400)
+                return
+            with bot.editing(bot.GALLERY_QUEUE_FILE):
+                doc = bot.load_gallery_queue()
+                q_idx = next((i for i, q in enumerate(doc["queue"]) if q.get("id") == item_id), None)
+                if op == "remove":
+                    if q_idx is not None:
+                        if doc["queue"][q_idx].get("state") == "posting":
+                            self.send_error(409)
+                            return
+                        removed = doc["queue"].pop(q_idx)
+                        _unlink_unreferenced_gallery_file(doc, removed.get("file"))
+                    elif item_id in doc["results"]:
+                        removed = doc["results"].pop(item_id)
+                        _unlink_unreferenced_gallery_file(doc, removed.get("file"))
+                    else:
+                        self.send_error(404)
+                        return
+                elif op == "edit":
+                    if q_idx is None:
+                        self.send_error(404)
+                        return
+                    cur = doc["queue"][q_idx]
+                    if cur.get("state") in ("uploading", "posting"):
+                        self.send_error(409)
+                        return
+                    mtype = cur.get("media_type") or "image"
+                    itype = request.get("image_type") if ("image_type" in request and mtype == "image") else cur.get("image_type", "")
+                    if mtype == "image" and itype not in bot.VALID_IMAGE_TYPES:
+                        self.send_error(400)
+                        return
+                    rating = request.get("rating", cur.get("rating", "s"))
+                    if rating not in bot.VALID_RATINGS:
+                        self.send_error(400)
+                        return
+                    if "list_id" in request:
+                        lid = request["list_id"]
+                        if lid is not None and not (type(lid) is int and lid > 0):
+                            self.send_error(400)
+                            return
+                        cur["list_id"] = lid
+                    if "source" in request:
+                        cur["source"] = str(request["source"] or "").strip()[:500]
+                    if "description" in request:
+                        cur["description"] = str(request["description"] or "").strip()[:2000]
+                    cur["image_type"] = itype if mtype == "image" else ""
+                    cur["rating"] = rating
+                    if "tags" in request or "image_type" in request:
+                        cur["tags"] = _sanitize_gallery_tags(request.get("tags", cur.get("tags")), media_type=mtype, image_type=cur["image_type"])
+                elif op == "retry":
+                    if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+                        self.send_error(409)
+                        return
+                    res = doc["results"].get(item_id)
+                    if not res or not res.get("file") or not (bot.GALLERY_FILES / res["file"]).is_file():
+                        self.send_error(404)
+                        return
+                    if len(doc["queue"]) >= bot.GALLERY_QUEUE_MAX:
+                        self.send_error(429)
+                        return
+                    doc["results"].pop(item_id, None)
+                    requeued = _sanitize_gallery_item({
+                        "file": res["file"],
+                        "filename": res.get("filename"),
+                        "image_type": res.get("image_type") or "",
+                        "rating": res.get("rating") or "s",
+                        "tags": res.get("tags") or [],
+                        "source": res.get("source") or "",
+                        "description": res.get("description") or "",
+                        "list_id": res.get("list_id"),
+                    }, default_skip=doc["config"]["skip_duplicates"])
+                    if not requeued:
+                        self.send_error(404)
+                        return
+                    doc["queue"].append(requeued)
+                    doc["config"]["paused"] = False
+                    doc["paused_reason"] = None
+                elif op == "move":
+                    if q_idx is None:
+                        self.send_error(404)
+                        return
+                    direction = request.get("to")
+                    active_head = bool(doc["queue"] and doc["queue"][0].get("state") in ("uploading", "posting"))
+                    min_idx = 1 if active_head else 0
+                    if q_idx < min_idx:
+                        self.send_error(409)
+                        return
+                    if direction == "top":
+                        target_idx = min_idx
+                    elif direction == "up":
+                        target_idx = max(min_idx, q_idx - 1)
+                    elif direction == "down":
+                        target_idx = min(len(doc["queue"]) - 1, q_idx + 1)
+                    else:
+                        self.send_error(400)
+                        return
+                    item = doc["queue"].pop(q_idx)
+                    doc["queue"].insert(target_idx, item)
+                bot.write_json(bot.GALLERY_QUEUE_FILE, doc)
+            _invalidate_status()
+            self.answer_json({"ok": True, "gallery": gallery_view()})
+            return
+
+        if self.path == "/api/gallery/control":
+            op = request.get("op")
+            with bot.editing(bot.GALLERY_QUEUE_FILE):
+                doc = bot.load_gallery_queue()
+                if "gap" in request:
+                    raw_gap = request.get("gap")
+                    if not isinstance(raw_gap, (int, float)) or isinstance(raw_gap, bool):
+                        self.send_error(400)
+                        return
+                    doc["config"]["gap"] = bot.clamp_gap(raw_gap)
+                if "skip_duplicates" in request:
+                    if not isinstance(request.get("skip_duplicates"), bool):
+                        self.send_error(400)
+                        return
+                    doc["config"]["skip_duplicates"] = request["skip_duplicates"]
+                if "paused" in request:
+                    if not isinstance(request.get("paused"), bool):
+                        self.send_error(400)
+                        return
+                    paused = request["paused"]
+                    doc["config"]["paused"] = paused
+                    if not paused:
+                        doc["paused_reason"] = None
+                        for q in doc["queue"]:
+                            if q.get("state") == "paused":
+                                q["state"] = "cooldown" if q.get("upload_token") else "queued"
+                                q["error"] = None
+                if op == "retry_failed":
+                    if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+                        self.send_error(409)
+                        return
+                    failed_ids = [rid for rid, r in list(doc["results"].items()) if r.get("ok") is not True and r.get("file") and (bot.GALLERY_FILES / r["file"]).is_file()]
+                    existing_files = {q.get("file") for q in doc["queue"]}
+                    for rid in failed_ids:
+                        if len(doc["queue"]) >= bot.GALLERY_QUEUE_MAX:
+                            break
+                        res = doc["results"][rid]
+                        if res["file"] in existing_files:
+                            doc["results"].pop(rid, None)
+                            continue
+                        requeued = _sanitize_gallery_item(res, default_skip=doc["config"]["skip_duplicates"])
+                        if requeued:
+                            doc["results"].pop(rid, None)
+                            existing_files.add(res["file"])
+                            doc["queue"].append(requeued)
+                    doc["config"]["paused"] = False
+                    doc["paused_reason"] = None
+                elif op == "clear_done":
+                    for rid in [rid for rid, r in doc["results"].items() if r.get("ok") is True]:
+                        removed = doc["results"].pop(rid)
+                        _unlink_unreferenced_gallery_file(doc, removed.get("file"))
+                elif op == "clear_results":
+                    old_res = list(doc["results"].values())
+                    doc["results"] = {}
+                    for r in old_res:
+                        _unlink_unreferenced_gallery_file(doc, r.get("file"))
+                elif op == "clear_queue":
+                    kept = [q for q in doc["queue"] if q.get("state") == "posting"]
+                    dropped = [q for q in doc["queue"] if q.get("state") != "posting"]
+                    doc["queue"] = kept
+                    for q in dropped:
+                        _unlink_unreferenced_gallery_file(doc, q.get("file"))
+                    if not doc["queue"]:
+                        doc["paused_reason"] = None
+                elif op is not None:
+                    self.send_error(400)
+                    return
+                bot.write_json(bot.GALLERY_QUEUE_FILE, doc)
+            _invalidate_status()
+            self.answer_json({"ok": True, "gallery": gallery_view()})
+            return
 
     def sign_in(self, request):
         """From the sign-in page, while the bot's signed out (it leaves its browser alone then):
