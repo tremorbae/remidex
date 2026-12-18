@@ -569,6 +569,89 @@ def process_gallery(site, state=None):
     return 0.0
 
 
+def _remove_deleted_results(post_id, result_id=None):
+    with editing(GALLERY_QUEUE_FILE):
+        doc = load_gallery_queue()
+        removed_files = []
+        keep_results = {}
+        for rid, r in doc["results"].items():
+            if (result_id and rid == result_id) or r.get("post_id") == post_id:
+                if isinstance(r.get("file"), str):
+                    removed_files.append(r["file"])
+            else:
+                keep_results[rid] = r
+        doc["results"] = keep_results
+        referenced = {q.get("file") for q in doc["queue"]} | {r.get("file") for r in doc["results"].values()}
+        for fname in removed_files:
+            if fname not in referenced and GALLERY_FILE_NAME.match(fname):
+                (GALLERY_FILES / fname).unlink(missing_ok=True)
+        write_json(GALLERY_QUEUE_FILE, doc)
+
+
+def _record_delete_error(result_id, error):
+    if not result_id:
+        return
+    with editing(GALLERY_QUEUE_FILE):
+        doc = load_gallery_queue()
+        if result_id in doc["results"]:
+            doc["results"][result_id]["error"] = error
+            write_json(GALLERY_QUEUE_FILE, doc)
+
+
+def delete_gallery_post(site, post_id, result_id=None):
+    """Attempts to permanently delete a RemiliaDB Gallery post from RemiliaNET (`DELETE /booru/posts/{id}`,
+    falling back to `POST /booru/posts/{id}/privacy` -> `DELETE` if public posts require privatization first)."""
+    if type(post_id) is not int or post_id <= 0:
+        return {"ok": False, "status": 400, "error": "Invalid Gallery post ID"}
+
+    st, hdrs, body = _signed_call_full(site, "DELETE", f"/booru/posts/{post_id}", None, timeout=30)
+    if st in (200, 202, 204):
+        _remove_deleted_results(post_id, result_id=result_id)
+        log(f"Gallery: deleted post #{post_id} from RemiliaNET.")
+        return {"ok": True, "post_id": post_id, "privatized": False, "status": st}
+
+    msg = _body_error(body, st)
+    cf_hit = st == 403 and isinstance(body, dict) and bool(body.get("cf_challenge"))
+    muted = st == 403 and ("booru:muted" in str((hdrs or {}).get("hx-trigger") or "").lower() or "muted" in msg.lower())
+    if cf_hit:
+        err = "Cloudflare check needed in Chrome on www.remilia.net"
+        _record_delete_error(result_id, err)
+        return {"ok": False, "post_id": post_id, "cf": True, "status": st, "error": err}
+    if muted:
+        err = "You are muted on RemiliaNET Gallery"
+        _record_delete_error(result_id, err)
+        return {"ok": False, "post_id": post_id, "muted": True, "status": st, "error": err}
+    if st == 429:
+        wait, _ = parse_retry_after(hdrs, body, default=5.0)
+        err = f"Rate limited by RemiliaNET (wait {max(1, math.ceil(wait))}s)"
+        _record_delete_error(result_id, err)
+        return {"ok": False, "post_id": post_id, "status": 429, "retry_after": wait, "error": err}
+    if st == 0:
+        err = "No response from RemiliaNET (check connection and try again)"
+        _record_delete_error(result_id, err)
+        return {"ok": False, "post_id": post_id, "status": 0, "error": err}
+
+    if st in (400, 403, 409):
+        p_st, _, p_body = _signed_call_full(site, "POST", f"/booru/posts/{post_id}/privacy", {"is_private": True}, timeout=20)
+        if p_st in (200, 202, 204):
+            st2, _, body2 = _signed_call_full(site, "DELETE", f"/booru/posts/{post_id}", None, timeout=30)
+            if st2 in (200, 202, 204):
+                _remove_deleted_results(post_id, result_id=result_id)
+                log(f"Gallery: privatized and deleted post #{post_id} from RemiliaNET.")
+                return {"ok": True, "post_id": post_id, "privatized": True, "status": st2}
+            msg2 = _body_error(body2, st2)
+            err = f"Post #{post_id} set private (hidden), but RemiliaNET refused delete ({msg2})"
+            _record_delete_error(result_id, err)
+            return {"ok": False, "post_id": post_id, "privatized": True, "status": st2, "error": err}
+        p_msg = _body_error(p_body, p_st)
+        if p_st and p_st not in (404, 405):
+            msg = f"{msg} (privacy update also returned {p_msg})"
+
+    err = f"RemiliaNET refused to delete #{post_id}: {msg}"
+    _record_delete_error(result_id, err)
+    return {"ok": False, "post_id": post_id, "status": st, "error": err}
+
+
 def clean_orphaned_gallery_files():
     """Deletes staged gallery files no longer referenced by queue or retryable results after 24 hours."""
     if not GALLERY_FILES.is_dir():

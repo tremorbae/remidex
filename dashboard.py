@@ -2149,7 +2149,7 @@ class Handler(BaseHTTPRequestHandler):
         allowed_attach = ct in (GALLERY_TYPES if self.path == "/api/gallery/attach" else CHAT_TYPES)
         if (self.path not in ("/api/switch", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
                               "/api/claim", "/api/restore", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
-                              "/api/gallery/attach", "/api/gallery/queue", "/api/gallery/item", "/api/gallery/control", "/api/gallery/list",
+                              "/api/gallery/attach", "/api/gallery/queue", "/api/gallery/item", "/api/gallery/control", "/api/gallery/list", "/api/gallery/delete-post",
                               "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
                 or (not allowed_attach if attaching else ct != "application/json") or not origin_ok):
             self.send_error(403)
@@ -2466,7 +2466,28 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def gallery_post(self, request):
-        """Handles Gallery batch queue creation, per-item edits/retries/removals, batch controls, and list creation."""
+        """Handles Gallery batch queue creation, per-item edits/retries/removals, batch controls, list creation, and post deletion."""
+        if self.path == "/api/gallery/delete-post":
+            if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+                self.send_error(409)
+                return
+            raw_pid = request.get("post_id")
+            post_id = None
+            if type(raw_pid) is int and raw_pid > 0:
+                post_id = raw_pid
+            elif isinstance(raw_pid, str):
+                m = re.match(r"^(?:#?(\d{1,12})|https?://(?:www\.)?remilia\.net/db/posts/(\d{1,12})(?:[/?#].*)?)\Z", raw_pid.strip())
+                if m:
+                    post_id = int(m[1] or m[2])
+            if not post_id or post_id <= 0:
+                self.send_error(400)
+                return
+            rid = request.get("result_id") if isinstance(request.get("result_id"), str) else None
+            res = bot.delete_gallery_post(browser.Site(), post_id, result_id=rid)
+            _invalidate_status()
+            self.answer_json({**res, "gallery": gallery_view()})
+            return
+
         if self.path == "/api/gallery/list":
             if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
                 self.send_error(409)

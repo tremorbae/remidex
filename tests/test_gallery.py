@@ -330,4 +330,81 @@ ok(st_q == 200 and q_big["added"] == 220 and len(q_big["gallery"]["queue"]) == 2
    f"queued 220 files in one batch with zero queue limit (st={st_q}, len={len(q_big['gallery']['queue']) if q_big else None})")
 post("/api/gallery/control", {"op": "clear_queue"})
 
+# Step K: Delete uploaded post from RemiliaNET (direct DELETE, privacy fallback, muted/refusal, and dashboard route)
+class FakeDeleteSite:
+    mode = "direct"
+    seen = []
+
+    def __init__(self, *a, **kw):
+        pass
+
+    def signed_api_full(self, method, path, body=None, timeout=30):
+        FakeDeleteSite.seen.append((method, path, body))
+        if FakeDeleteSite.mode == "direct":
+            return (204, {}, None) if method == "DELETE" else (404, {}, {})
+        if FakeDeleteSite.mode == "privatize":
+            if method == "DELETE" and len([c for c in FakeDeleteSite.seen if c[0] == "DELETE"]) == 1:
+                return 403, {}, {"error": "only private posts can be deleted"}
+            if method == "POST" and path.endswith("/privacy") and body == {"is_private": True}:
+                return 204, {}, None
+            if method == "DELETE":
+                return 200, {}, None
+        if FakeDeleteSite.mode == "muted":
+            return 403, {"hx-trigger": "booru:muted"}, {"error": "muted"}
+        if FakeDeleteSite.mode == "not_found":
+            return 404, {}, {"error": "not found"}
+        return 500, {}, {"error": "server error"}
+
+
+# Seed two posted results in gallery_queue.json
+doc = pb.load_gallery_queue()
+doc["results"]["res_del1"] = {"id": "res_del1", "filename": "a.png", "file": None, "ok": True, "duplicate": False, "post_id": 9101, "tags": ["image"], "at": clock["t"]}
+doc["results"]["res_del2"] = {"id": "res_del2", "filename": "b.png", "file": None, "ok": True, "duplicate": False, "post_id": 9102, "tags": ["image"], "at": clock["t"]}
+pb.write_json(pb.GALLERY_QUEUE_FILE, doc)
+
+dashboard.browser.Site = FakeDeleteSite
+try:
+    ok(post("/api/gallery/delete-post", {"post_id": "bad"})[0] == 400, "invalid post_id rejected")
+    pb.write_json(pb.STATE_FILE, {"handle": "me", "needs_login": True})
+    ok(post("/api/gallery/delete-post", {"post_id": 9101})[0] == 409, "signed-out delete returns 409")
+    pb.write_json(pb.STATE_FILE, {"handle": "me", "needs_login": False})
+
+    # 1) Direct DELETE 204 succeeds and removes matching result
+    FakeDeleteSite.mode = "direct"
+    FakeDeleteSite.seen.clear()
+    st_d, ans_d = post("/api/gallery/delete-post", {"post_id": "https://www.remilia.net/db/posts/9101", "result_id": "res_del1"})
+    ok(st_d == 200 and ans_d["ok"] is True and ans_d["post_id"] == 9101 and ("DELETE", "/booru/posts/9101", None) in FakeDeleteSite.seen,
+       f"direct DELETE removes post on RemiliaNET ({ans_d})")
+    ok("res_del1" not in pb.load_gallery_queue()["results"], "deleted post removed from RemiDex results")
+
+    # 2) Public post requiring privatization fallback (POST /privacy -> DELETE)
+    FakeDeleteSite.mode = "privatize"
+    FakeDeleteSite.seen.clear()
+    st_d2, ans_d2 = post("/api/gallery/delete-post", {"post_id": "#9102", "result_id": "res_del2"})
+    ok(st_d2 == 200 and ans_d2["ok"] is True and ans_d2["privatized"] is True, f"privacy fallback + DELETE succeeds ({ans_d2})")
+    ok(FakeDeleteSite.seen == [
+        ("DELETE", "/booru/posts/9102", None),
+        ("POST", "/booru/posts/9102/privacy", {"is_private": True}),
+        ("DELETE", "/booru/posts/9102", None),
+    ], f"fallback sequence matched RemiliaDB contract: {FakeDeleteSite.seen}")
+    ok("res_del2" not in pb.load_gallery_queue()["results"], "privatized+deleted post removed from RemiDex results")
+
+    # 3) Muted / 404 keeps result intact with error instead of falsely succeeding
+    doc = pb.load_gallery_queue()
+    doc["results"]["res_keep"] = {"id": "res_keep", "filename": "c.png", "file": None, "ok": True, "duplicate": False, "post_id": 9103, "tags": ["image"], "at": clock["t"]}
+    pb.write_json(pb.GALLERY_QUEUE_FILE, doc)
+    FakeDeleteSite.mode = "muted"
+    FakeDeleteSite.seen.clear()
+    st_m, ans_m = post("/api/gallery/delete-post", {"post_id": 9103, "result_id": "res_keep"})
+    ok(st_m == 200 and ans_m["ok"] is False and ans_m.get("muted") is True and "muted" in ans_m["error"].lower(),
+       f"muted refusal surfaces cleanly without privatization ({ans_m}, seen={FakeDeleteSite.seen})")
+    ok(len(FakeDeleteSite.seen) == 1 and "res_keep" in pb.load_gallery_queue()["results"], "muted delete did not retry privacy or drop result")
+
+    FakeDeleteSite.mode = "not_found"
+    st_nf, ans_nf = post("/api/gallery/delete-post", {"post_id": 9103, "result_id": "res_keep"})
+    ok(st_nf == 200 and ans_nf["ok"] is False and ans_nf["status"] == 404 and "res_keep" in pb.load_gallery_queue()["results"],
+       f"404 reports failure and keeps result intact ({ans_nf})")
+finally:
+    dashboard.browser.Site = orig_dash_site
+
 ok.done()

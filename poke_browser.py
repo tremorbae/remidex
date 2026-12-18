@@ -160,6 +160,7 @@ from remidex.gallery import (  # noqa: F401
     VALID_RATINGS,
     clamp_gap,
     clean_orphaned_gallery_files,
+    delete_gallery_post,
     gallery_due_in,
     gallery_waiting,
     load_gallery_queue,
