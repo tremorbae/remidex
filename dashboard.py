@@ -16,6 +16,7 @@ import os
 import posixpath
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -531,7 +532,7 @@ def gallery_view():
         "added_at": q.get("added_at") or 0.0,
     } for q in doc["queue"]]
     results = []
-    for r in reversed(list(doc["results"].values())[-60:]):
+    for r in reversed(list(doc["results"].values())[-200:]):
         fname = r.get("file")
         kept = bool(isinstance(fname, str) and bot.GALLERY_FILE_NAME.match(fname) and (bot.GALLERY_FILES / fname).is_file())
         results.append({
@@ -2159,11 +2160,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.chat_attach()
             return
-        try:  # (a bio can be 244 emoji, a chat message 4,000 characters, a backup up to 2 MB, a gallery batch up to 512 KB)
+        try:  # (a bio can be 244 emoji, a chat message 4,000 characters, a backup up to 2 MB, a gallery batch up to 10 MB)
             if self.path == "/api/restore":
                 limit = 2_000_000
             elif self.path == "/api/gallery/queue":
-                limit = 512_000
+                limit = 10_000_000
             elif self.path in ("/api/chat/send", "/api/gallery/item"):
                 limit = 60000
             else:
@@ -2416,21 +2417,20 @@ class Handler(BaseHTTPRequestHandler):
         bot.GALLERY_FILES.mkdir(parents=True, exist_ok=True)
         with _gallery_attach_lock:
             now = time.time()
-            total_bytes = 0
-            file_count = 0
             for existing in list(bot.GALLERY_FILES.iterdir()):
                 try:
                     st = existing.stat()
                     if existing.name.endswith(".part") and now - st.st_mtime > 3600:
                         existing.unlink(missing_ok=True)
-                        continue
-                    file_count += 1
-                    total_bytes += st.st_size
                 except OSError:
                     pass
-            if file_count >= bot.GALLERY_FILES_MAX or total_bytes + size > bot.GALLERY_DISK_CAP:
-                self.send_error(429)
-                return
+            try:
+                free_bytes = shutil.disk_usage(bot.GALLERY_FILES).free
+                if free_bytes < size + getattr(bot, "GALLERY_DISK_FREE_MIN", 100 * 1024 * 1024):
+                    self.send_error(429)
+                    return
+            except OSError:
+                pass
             name = secrets.token_hex(12) + ext
             part = bot.GALLERY_FILES / f"{name}.part"
             part.touch()
@@ -2497,7 +2497,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409)
                 return
             raw_items = request.get("items")
-            if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= bot.GALLERY_QUEUE_MAX):
+            if not isinstance(raw_items, list) or len(raw_items) < 1:
+                self.send_error(400)
+                return
+            if bot.GALLERY_QUEUE_MAX is not None and len(raw_items) > bot.GALLERY_QUEUE_MAX:
                 self.send_error(400)
                 return
             with bot.editing(bot.GALLERY_QUEUE_FILE):
@@ -2522,7 +2525,7 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     existing_files.add(item["file"])
                     added.append(item)
-                if len(doc["queue"]) + len(added) > bot.GALLERY_QUEUE_MAX:
+                if bot.GALLERY_QUEUE_MAX is not None and len(doc["queue"]) + len(added) > bot.GALLERY_QUEUE_MAX:
                     self.send_error(429)
                     return
                 doc["queue"].extend(added)
@@ -2596,7 +2599,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not res or not res.get("file") or not (bot.GALLERY_FILES / res["file"]).is_file():
                         self.send_error(404)
                         return
-                    if len(doc["queue"]) >= bot.GALLERY_QUEUE_MAX:
+                    if bot.GALLERY_QUEUE_MAX is not None and len(doc["queue"]) >= bot.GALLERY_QUEUE_MAX:
                         self.send_error(429)
                         return
                     doc["results"].pop(item_id, None)
@@ -2676,7 +2679,7 @@ class Handler(BaseHTTPRequestHandler):
                     failed_ids = [rid for rid, r in list(doc["results"].items()) if r.get("ok") is not True and r.get("file") and (bot.GALLERY_FILES / r["file"]).is_file()]
                     existing_files = {q.get("file") for q in doc["queue"]}
                     for rid in failed_ids:
-                        if len(doc["queue"]) >= bot.GALLERY_QUEUE_MAX:
+                        if bot.GALLERY_QUEUE_MAX is not None and len(doc["queue"]) >= bot.GALLERY_QUEUE_MAX:
                             break
                         res = doc["results"][rid]
                         if res["file"] in existing_files:

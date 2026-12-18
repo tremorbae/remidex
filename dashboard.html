@@ -685,7 +685,8 @@
   .gal-drop.drag { border-color: var(--accent); background: var(--surface-2); }
   .gal-drop b { font: 13px/1.2 RemiliaPixel, monospace; letter-spacing: .04em; color: var(--text); }
   .gal-drop p { margin: 5px 0 0; font-size: 12px; color: var(--text-2); }
-  .gal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; margin-top: 10px; }
+  .gal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; margin-top: 10px; max-height: 360px; overflow-y: auto; padding-right: 4px; }
+  .gal-thumb.more { display: grid; place-items: center; text-align: center; min-height: 110px; color: var(--text-2); padding: 8px; font-size: 12px; }
   .gal-thumb { position: relative; border: 1px solid var(--border-light); border-radius: 8px; background: var(--surface-1); padding: 5px; display: grid; gap: 4px; font-size: 11px; }
   .gal-thumb img, .gal-thumb .gal-vid { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 5px; background: var(--surface-3); display: grid; place-items: center; font: 11px RemiliaPixel, monospace; color: var(--text-2); }
   .gal-thumb .gal-fn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
@@ -711,7 +712,8 @@
   .gal-banner { margin-bottom: 10px; padding: 8px 10px; border-radius: 7px; border: 1px solid #d6852b88; background: #e89b2d1f; color: var(--text); font-size: 12px; display: none; }
   .gal-banner.err { border-color: #d6372b88; background: #d6372b1a; }
   .gal-banner.show { display: block; }
-  .gal-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .gal-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; max-height: 440px; overflow-y: auto; padding-right: 2px; }
+  .gal-more-note { text-align: center; padding: 8px; font-size: 12px; color: var(--text-2); border: 1px dashed var(--border-light); border-radius: 7px; background: var(--surface-1); }
   .gal-item { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 9px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border-light); font-size: 12px; }
   .gal-item .gal-pic { width: 44px; height: 44px; border-radius: 6px; object-fit: cover; background: var(--surface-3); display: grid; place-items: center; font: 10px RemiliaPixel, monospace; color: var(--text-2); overflow: hidden; }
   .gal-item .gal-pic img { width: 100%; height: 100%; object-fit: cover; }
@@ -3849,10 +3851,17 @@ function galAddTagsFromText(raw) {
   galRenderTagChips();
 }
 
+function galInferMime(file) {
+  if (file.type && /^(image\/(jpeg|png|gif|webp)|video\/(mp4|webm|quicktime))$/.test(file.type)) return file.type;
+  const ext = (String(file.name || "").match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || "";
+  return ({jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime"})[ext] || "";
+}
+
 function galStageValidate(file) {
   const maxMB = galState && galState.companion_active ? (galState.max_upload_bytes / (1024 * 1024)) : 100;
-  const isImg = /^image\/(jpeg|png|gif|webp)$/.test(file.type);
-  const isVid = /^video\/(mp4|webm|quicktime)$/.test(file.type);
+  const mime = galInferMime(file);
+  const isImg = /^image\//.test(mime);
+  const isVid = /^video\//.test(mime);
   if (!isImg && !isVid) return "Unsupported file type";
   if (isImg && file.size > 10 * 1024 * 1024) return "Image exceeds 10 MB";
   if (isVid && galState && galState.companion_active && file.size > galState.max_upload_bytes) return `Companion mode max ${maxMB.toFixed(1)} MB`;
@@ -3860,13 +3869,61 @@ function galStageValidate(file) {
   return null;
 }
 
+const GAL_STAGE_PREVIEW_LIMIT = 60;
+const GAL_QUEUE_RENDER_LIMIT = 100;
+
 function galAddFiles(fileList) {
   for (const file of fileList || []) {
-    if (galStaged.length >= 150) break;
-    const url = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
-    galStaged.push({file, url, err: galStageValidate(file)});
+    galStaged.push({file, url: null, err: galStageValidate(file)});
   }
   galRenderStaged();
+}
+
+function galReadEntry(entry) {
+  return new Promise(resolve => {
+    if (!entry) { resolve([]); return; }
+    if (entry.isFile) {
+      entry.file(f => resolve([f]), () => resolve([]));
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const out = [];
+      const readBatch = () => {
+        reader.readEntries(async entries => {
+          if (!entries.length) { resolve(out); return; }
+          for (const sub of entries) out.push(...await galReadEntry(sub));
+          readBatch();
+        }, () => resolve(out));
+      };
+      readBatch();
+      return;
+    }
+    resolve([]);
+  });
+}
+
+function galDropEntriesSync(dt) {
+  const items = dt && dt.items ? Array.from(dt.items) : [];
+  const entries = [];
+  for (const item of items) {
+    if (item.kind === "file" && typeof item.webkitGetAsEntry === "function") {
+      const ent = item.webkitGetAsEntry();
+      if (ent) entries.push(ent);
+    }
+  }
+  return entries;
+}
+
+async function galAddDropTransfer(dt) {
+  const entries = galDropEntriesSync(dt);
+  if (entries.some(e => e.isDirectory)) {
+    const all = [];
+    for (const ent of entries) all.push(...await galReadEntry(ent));
+    galAddFiles(all);
+    return;
+  }
+  galAddFiles(dt ? dt.files : []);
 }
 
 function galClearStaged() {
@@ -3885,7 +3942,12 @@ function galRenderStaged() {
   $("galSubmitBtn").textContent = `Queue ${valid.length} File${valid.length === 1 ? "" : "s"}`;
   if (!galStaged.length) { grid.style.display = "none"; return; }
   grid.style.display = "";
-  galStaged.forEach((s, idx) => {
+  const shown = galStaged.slice(0, GAL_STAGE_PREVIEW_LIMIT);
+  for (let idx = GAL_STAGE_PREVIEW_LIMIT; idx < galStaged.length; idx++) {
+    if (galStaged[idx].url) { URL.revokeObjectURL(galStaged[idx].url); galStaged[idx].url = null; }
+  }
+  shown.forEach((s, idx) => {
+    if (!s.url && s.file.type && s.file.type.startsWith("image/")) s.url = URL.createObjectURL(s.file);
     const card = document.createElement("div");
     card.className = "gal-thumb" + (s.err ? " bad" : "");
     if (s.url) {
@@ -3896,7 +3958,7 @@ function galRenderStaged() {
     } else {
       const vid = document.createElement("div");
       vid.className = "gal-vid";
-      vid.textContent = "VIDEO";
+      vid.textContent = s.file.type && s.file.type.startsWith("video/") ? "VIDEO" : "FILE";
       card.appendChild(vid);
     }
     const fn = document.createElement("div");
@@ -3918,6 +3980,14 @@ function galRenderStaged() {
     card.append(fn, meta, rm);
     grid.appendChild(card);
   });
+  if (galStaged.length > GAL_STAGE_PREVIEW_LIMIT) {
+    const extra = galStaged.slice(GAL_STAGE_PREVIEW_LIMIT);
+    const extraBad = extra.filter(s => s.err).length;
+    const more = document.createElement("div");
+    more.className = "gal-thumb more";
+    more.textContent = `+${extra.length} more file${extra.length === 1 ? "" : "s"} ready` + (extraBad ? ` (${extraBad} skipped)` : "");
+    grid.appendChild(more);
+  }
 }
 
 function galFillListSelects() {
@@ -4053,13 +4123,15 @@ function renderGallery() {
     $("galPauseBtn").textContent = cfg.paused ? "Resume" : "Pause";
     const ql = $("galQueueList");
     ql.textContent = "";
-    q.forEach((item, idx) => {
+    q.slice(0, GAL_QUEUE_RENDER_LIMIT).forEach((item, idx) => {
       const row = document.createElement("div");
       row.className = "gal-item";
       const pic = document.createElement("div");
       pic.className = "gal-pic";
       if (item.thumb && item.media_type === "image") {
         const img = document.createElement("img");
+        img.loading = "lazy";
+        img.decoding = "async";
         img.src = item.thumb;
         pic.appendChild(img);
       } else {
@@ -4114,6 +4186,12 @@ function renderGallery() {
       row.append(pic, main, acts);
       ql.appendChild(row);
     });
+    if (q.length > GAL_QUEUE_RENDER_LIMIT) {
+      const more = document.createElement("div");
+      more.className = "gal-more-note";
+      more.textContent = `... and ${q.length - GAL_QUEUE_RENDER_LIMIT} more waiting in queue`;
+      ql.appendChild(more);
+    }
   }
 
   const resWrap = $("galResultsWrap");
@@ -4131,6 +4209,8 @@ function renderGallery() {
       pic.className = "gal-pic";
       if (r.thumb && r.media_type === "image") {
         const img = document.createElement("img");
+        img.loading = "lazy";
+        img.decoding = "async";
         img.src = r.thumb;
         pic.appendChild(img);
       } else {
@@ -4219,68 +4299,107 @@ async function galQueueBatch() {
   const valid = galStaged.filter(s => !s.err);
   if (!valid.length) return;
   const btn = $("galSubmitBtn");
+  const clrBtn = $("galClearSelBtn");
   const prog = $("galStageProg");
   btn.disabled = true;
+  clrBtn.disabled = true;
   galShowBanner("", false);
-  const uploaded = [];
+  const gapVal = Math.max(5, Math.min(300, Number($("galGap").value) || 16));
+  const skipDup = $("galSkipDup").checked;
+  const baseTags = [...galTags];
+  const baseRating = $("galRating").value;
+  const baseImgType = $("galImgType").value;
+  const baseSource = $("galSource").value.trim();
+  const baseDesc = $("galDesc").value.trim();
+  const baseListId = $("galListSel").value ? Number($("galListSel").value) : null;
+  const CHUNK_SIZE = 25;
+  let chunk = [];
+  let chunkRefs = [];
+  let totalQueued = 0;
+
+  const flushChunk = async () => {
+    if (!chunk.length) return;
+    prog.textContent = `Queuing ${chunk.length} post${chunk.length === 1 ? "" : "s"} (${totalQueued + chunk.length}/${valid.length})…`;
+    const d = await post("/api/gallery/queue", {
+      items: chunk,
+      gap: gapVal,
+      skip_duplicates: skipDup,
+      unpause: true,
+    });
+    totalQueued += chunk.length;
+    if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
+    const doneSet = new Set(chunkRefs);
+    for (const s of chunkRefs) if (s.url) URL.revokeObjectURL(s.url);
+    galStaged = galStaged.filter(s => !doneSet.has(s));
+    galRenderStaged();
+    btn.disabled = true;
+    chunk = [];
+    chunkRefs = [];
+  };
+
   try {
     for (let i = 0; i < valid.length; i++) {
       const s = valid[i];
       prog.textContent = `Uploading ${i + 1}/${valid.length}: ${s.file.name}…`;
       const r = await fetch("/api/gallery/attach", {
         method: "POST",
-        headers: {"Content-Type": s.file.type, "X-Filename": encodeURIComponent(s.file.name)},
+        headers: {"Content-Type": galInferMime(s.file) || s.file.type || "application/octet-stream", "X-Filename": encodeURIComponent(s.file.name)},
         body: s.file,
       });
       if (!r.ok) {
         let msg = `HTTP ${r.status}`;
         if (r.status === 409) msg = "Sign in to RemiliaNET first";
         else if (r.status === 413) msg = `${s.file.name} is too large`;
-        else if (r.status === 429) msg = "Gallery staging limit reached (clear old items first)";
+        else if (r.status === 429) msg = "Host disk space low — clear old items first";
         throw new Error(msg);
       }
       const res = await r.json();
-      uploaded.push({
+      chunk.push({
         file: res.id,
         filename: s.file.name,
-        rating: $("galRating").value,
-        image_type: $("galImgType").value,
-        tags: [...galTags],
-        source: $("galSource").value.trim(),
-        description: $("galDesc").value.trim(),
-        list_id: $("galListSel").value ? Number($("galListSel").value) : null,
+        rating: baseRating,
+        image_type: baseImgType,
+        tags: baseTags,
+        source: baseSource,
+        description: baseDesc,
+        list_id: baseListId,
       });
+      chunkRefs.push(s);
+      if (chunk.length >= CHUNK_SIZE || i === valid.length - 1) {
+        await flushChunk();
+      }
     }
-    prog.textContent = `Queuing ${uploaded.length} post${uploaded.length === 1 ? "" : "s"}…`;
-    const gapVal = Math.max(5, Math.min(300, Number($("galGap").value) || 16));
-    const d = await post("/api/gallery/queue", {
-      items: uploaded,
-      gap: gapVal,
-      skip_duplicates: $("galSkipDup").checked,
-      unpause: true,
-    });
-    if (d && d.gallery) { galState = d.gallery; galFetchedAt = Date.now() / 1000; renderGallery(); }
-    galClearStaged();
-    prog.textContent = `Queued ${uploaded.length}!`;
+    if (!galStaged.length) $("galFileInput").value = "";
+    galRenderStaged();
+    prog.textContent = `Queued ${totalQueued}!`;
     setTimeout(() => { if (prog.textContent.startsWith("Queued ")) prog.textContent = ""; }, 4000);
   } catch (e) {
-    prog.textContent = "";
+    prog.textContent = totalQueued ? `Queued ${totalQueued}/${valid.length} before stop` : "";
     galShowBanner("Batch upload stopped: " + e.message, true);
-    btn.disabled = false;
+    galRenderStaged();
+  } finally {
+    clrBtn.disabled = false;
   }
 }
 
 (() => {
-  const drop = $("galDrop"), fin = $("galFileInput");
+  const sec = $("galSection"), drop = $("galDrop"), fin = $("galFileInput");
   if (!drop || !fin) return;
+  const hasFiles = e => e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes("Files");
   drop.onclick = () => fin.click();
   drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fin.click(); } };
   $("galPickBtn").onclick = () => fin.click();
   $("galClearSelBtn").onclick = galClearStaged;
   fin.onchange = () => { galAddFiles(fin.files); fin.value = ""; };
-  drop.ondragover = e => { e.preventDefault(); drop.classList.add("drag"); };
-  drop.ondragleave = () => drop.classList.remove("drag");
-  drop.ondrop = e => { e.preventDefault(); drop.classList.remove("drag"); galAddFiles(e.dataTransfer.files); };
+  const dragScope = sec || drop;
+  dragScope.ondragover = e => { if (hasFiles(e)) { e.preventDefault(); drop.classList.add("drag"); } };
+  dragScope.ondragleave = e => { if (!dragScope.contains(e.relatedTarget)) drop.classList.remove("drag"); };
+  dragScope.ondrop = e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    drop.classList.remove("drag");
+    galAddDropTransfer(e.dataTransfer);
+  };
 
   const tagIn = $("galTagIn");
   tagIn.onkeydown = e => {

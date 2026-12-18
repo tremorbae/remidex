@@ -315,4 +315,19 @@ __import__("os").utime(orphan, (clock["t"] - 90000, clock["t"] - 90000))
 pb.clean_orphaned_gallery_files()
 ok(not orphan.exists() and (pb.GALLERY_FILES / m_img["id"]).exists(), "orphan cleaner prunes >24h unreferenced files while keeping queued media")
 
+# Step J: Unlimited batch staging & queuing (>200 files without hitting 150/200 caps)
+post("/api/gallery/control", {"op": "clear_queue"})
+big_ids = []
+for i in range(220):
+    st_b, b_res = post("/api/gallery/attach", png_bytes, "image/png")
+    if st_b != 200:
+        ok(False, f"unlimited batch attach stopped early at {i}: HTTP {st_b}")
+        break
+    big_ids.append({"file": b_res["id"], "filename": f"img_{i}.png"})
+ok(len(big_ids) == 220, f"attached 220 files with zero count cap ({len(big_ids)})")
+st_q, q_big = post("/api/gallery/queue", {"items": big_ids})
+ok(st_q == 200 and q_big["added"] == 220 and len(q_big["gallery"]["queue"]) == 220,
+   f"queued 220 files in one batch with zero queue limit (st={st_q}, len={len(q_big['gallery']['queue']) if q_big else None})")
+post("/api/gallery/control", {"op": "clear_queue"})
+
 ok.done()

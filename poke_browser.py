@@ -143,6 +143,7 @@ from remidex.chat import (  # noqa: F401
 )
 from remidex.gallery import (  # noqa: F401
     GALLERY_DISK_CAP,
+    GALLERY_DISK_FREE_MIN,
     GALLERY_FILE_MAX_RELAY,
     GALLERY_FILE_NAME,
     GALLERY_FILES,
