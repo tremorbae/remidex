@@ -2389,13 +2389,9 @@ class Handler(BaseHTTPRequestHandler):
         if not item:
             self.send_error(400)
             return
-        with bot.editing(bot.CHAT_OUT_FILE):
-            out = bot.read_json(bot.CHAT_OUT_FILE)
-            queue = [q for q in listed(out.get("queue")) if isinstance(q, dict)]
-            if len(queue) >= CHAT_QUEUE_MAX:
-                self.send_error(429)
-                return
-            bot.write_json(bot.CHAT_OUT_FILE, {**out, "queue": queue + [item]})
+        if not bot.enqueue_message(item, path=bot.CHAT_OUT_FILE, queue_max=CHAT_QUEUE_MAX):
+            self.send_error(429)
+            return
         self.answer_json({"id": item["id"]})
 
     def gallery_attach(self):

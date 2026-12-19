@@ -52,7 +52,7 @@ sys.path.insert(0, str(ROOT))
 import dashboard  # noqa: E402  (the website's logo and fonts, made as each dashboard makes them)
 import store  # noqa: E402
 from remidex import chat as chat_mod, loop, recipes, relay, social  # noqa: E402
-from remidex.core import editing, log, read_json, write_json  # noqa: E402
+from remidex.core import SITE, editing, log, read_json, write_json  # noqa: E402
 from remidex.places import SHARED_DIR, USERS_DIR, homes  # noqa: E402
 from remidex.settings import BEETLE_SETTINGS, SOCIAL_SETTINGS  # noqa: E402
 
@@ -2374,7 +2374,7 @@ class Handler(BaseHTTPRequestHandler):
             _save_password_hash(home.name, _hash_password(pw))
             threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
             return self.answer_json({"ok": True})
-        if path in ("/api/companion/stream", "/api/companion/reply", "/api/companion/hello", "/api/companion/feed", "/api/companion/chat", "/api/companion/streaming") and not by_bearer:
+        if path in ("/api/companion/stream", "/api/companion/reply", "/api/companion/hello", "/api/companion/feed", "/api/companion/chat", "/api/companion/chat/send", "/api/companion/streaming") and not by_bearer:
             return self.answer(401, b"Companion Bearer token required")
         if path == "/api/companion/stream" and self.command == "GET":
             sid = None
@@ -2460,6 +2460,47 @@ class Handler(BaseHTTPRequestHandler):
             events = _chat_ws_events_ok(asked.get("events"))
             applied = chat_mod.apply_chat_ws(events, path=home / "dashboard" / "chat.json") if events else False
             return self.answer_json({"ok": True, "applied": applied, "count": len(events)})
+        if path == "/api/companion/chat/send":
+            text = asked.get("text")
+            reply_to = asked.get("reply_to")
+            if not (isinstance(text, str) and 1 <= len(text.strip()) <= 4000 and (reply_to is None or (type(reply_to) is int and reply_to > 0))):
+                return self.answer_json({"ok": False, "error": "Invalid message text or reply_to"}, status=400)
+            clean_text = text.strip()
+            payload = {"text": clean_text}
+            if reply_to is not None:
+                payload["in_reply_to_id"] = reply_to
+            if relay_hub.can_run(home.name):
+                res = relay_hub.call({
+                    "handle": home.name,
+                    "method": "POST",
+                    "url": f"{SITE}/api/chats/{chat_mod.GLOBAL_CHAT}/messages",
+                    "headers": {"Content-Type": "application/json", "Accept": "application/json"},
+                    "body": payload,
+                    "timeout": 15,
+                })
+                st = int(res.get("status") or 0)
+                if st in (200, 201):
+                    return self.answer_json({"ok": True, "mode": "companion"})
+                err_msg = res.get("error") or ""
+                if not err_msg and isinstance(res.get("text"), str):
+                    try:
+                        parsed = json.loads(res["text"])
+                        if isinstance(parsed, dict):
+                            err_msg = str(parsed.get("error") or parsed.get("message") or "")
+                    except ValueError:
+                        pass
+                if res.get("cf_challenge"):
+                    return self.answer_json({"ok": False, "error": "Cloudflare check needed on www.remilia.net in Chrome."}, status=503)
+                out_status = 429 if st == 429 else (400 if 400 <= st < 500 else 502)
+                return self.answer_json({"ok": False, "error": err_msg or f"RemiliaNET refused send (HTTP {st})"}, status=out_status)
+            if relay_hub.is_connected(home.name):
+                return self.answer_json({"ok": False, "error": "Cloudflare check needed on www.remilia.net in Chrome."}, status=503)
+            if (home / "cookies.json").exists():
+                item = {"id": secrets.token_hex(8), "text": clean_text, "reply_to": reply_to, "asked_at": time.time(), "files": []}
+                if not chat_mod.enqueue_message(item, path=home / "chat_out.json"):
+                    return self.answer_json({"ok": False, "error": "Chat send queue full; try again shortly."}, status=429)
+                return self.answer_json({"ok": True, "mode": "queued", "id": item["id"]}, status=202)
+            return self.answer_json({"ok": False, "error": "RemiDex Chrome Companion is offline. Open www.remilia.net in Chrome."}, status=503)
         if path == "/api/companion/streaming":
             st = social.save_streaming(asked.get("streaming") if isinstance(asked.get("streaming"), dict) else asked)
             if st is None:

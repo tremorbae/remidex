@@ -183,6 +183,19 @@ def chat_waiting(path=None):
     return isinstance(q, list) and any(isinstance(i, dict) and isinstance(i.get("id"), str) for i in q)
 
 
+def enqueue_message(item, path=None, queue_max=10):
+    """Appends one validated chat item to chat_out.json unless queue_max reached. Returns True if queued."""
+    target = path or CHAT_OUT_FILE
+    with editing(target):
+        out = read_json(target)
+        raw_q = out.get("queue")
+        queue = [q for q in (raw_q if isinstance(raw_q, list) else []) if isinstance(q, dict)]
+        if len(queue) >= queue_max:
+            return False
+        write_json(target, {**out, "queue": queue + [item]})
+    return True
+
+
 def attachments(item):
     """A message's pictures or video, as saved by the dashboard: [{"name": the file in CHAT_FILES, "label"}]."""
     return [f for f in item.get("files") or [] if isinstance(f, dict) and isinstance(f.get("name"), str) and ATTACHMENT_NAME.match(f["name"])]

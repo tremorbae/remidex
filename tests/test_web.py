@@ -1127,10 +1127,14 @@ try:
                     ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 200, "headers": {"content-type": "image/png"}, "body_b64": "iVBORw0KGgo="})
                 elif "/api/profile/whoami" in u:
                     ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 403, "cf_challenge": True, "headers": {}, "text": "<title>Just a moment...</title>"})
+                elif "/api/chats/1/messages" in u:
+                    sent_chat_calls.append(call)
+                    ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 201, "headers": {}, "text": "{}"})
                 else:
                     ask_ext("/api/companion/reply", tok3, {"id": call["id"], "status": 200, "headers": {}, "text": "{}"})
                 ev_n = ""
 
+    sent_chat_calls = []
     t3 = threading.Thread(target=sse_worker3, daemon=True)
     t3.start()
     relay.request("pw_user", "GET", "https://www.remilia.net/api/profile/whoami")
@@ -1139,6 +1143,7 @@ try:
     cf_still_on = web.relay_hub.status("pw_user").get("cf_blocked")
     relay.request("pw_user", "GET", "https://www.remilia.net/api/beetle/user")
     cf_cleared = not web.relay_hub.status("pw_user").get("cf_blocked")
+    live_send_st, _, live_send_body = ask_ext("/api/companion/chat/send", tok3, {"text": "  hello from companion  ", "reply_to": 101}, origin=None)
     stop_sse3.set()
     try:
         if sse_conn3.sock:
@@ -1149,6 +1154,24 @@ try:
     t3.join(timeout=1)
     ok(cf_on is True and cf_still_on is True and cf_cleared is True,
        f"pfp.remilia.net replies never clear main-site cf_blocked while www.remilia.net 200 clears it ({cf_on}, {cf_still_on}, {cf_cleared})")
+    ok(live_send_st == 200 and json.loads(live_send_body).get("mode") == "companion" and len(sent_chat_calls) == 1
+       and sent_chat_calls[0].get("body") == {"text": "hello from companion", "in_reply_to_id": 101},
+       f"POST /api/companion/chat/send relays directly through live Companion ({live_send_st}, {live_send_body}, {sent_chat_calls})")
+
+    cookie_send_st = ask("/api/companion/chat/send", {"text": "hi"}, cookie=pw_cookie)[0]
+    bad_send_st = ask_ext("/api/companion/chat/send", tok3, {"text": "   "}, origin=None)[0]
+    web.relay_hub.disconnect("pw_user")
+    (pw_home / "cookies.json").unlink(missing_ok=True)
+    off_send_st = ask_ext("/api/companion/chat/send", tok3, {"text": "hi"}, origin=None)[0]
+    (pw_home / "cookies.json").write_text("[]")
+    q_send_st, _, q_send_body = ask_ext("/api/companion/chat/send", tok3, {"text": "queued hi"}, origin=None)
+    q_doc = pb.read_json(pw_home / "chat_out.json")
+    (pw_home / "cookies.json").unlink(missing_ok=True)
+    (pw_home / "chat_out.json").unlink(missing_ok=True)
+    ok(cookie_send_st == 401 and bad_send_st == 400 and off_send_st == 503
+       and q_send_st == 202 and json.loads(q_send_body).get("mode") == "queued"
+       and len(q_doc.get("queue") or []) == 1 and q_doc["queue"][0]["text"] == "queued hi",
+       f"POST /api/companion/chat/send validates auth/body and handles offline/queued modes ({cookie_send_st}, {bad_send_st}, {off_send_st}, {q_send_st}, {q_doc})")
 
     # Companion gift status in /hello + /api/companion/chat + /api/companion/streaming
     gift_hello = ask_ext("/api/companion/hello", tok3, {
