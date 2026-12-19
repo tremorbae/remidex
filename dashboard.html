@@ -1894,6 +1894,20 @@ function profileButtons(p) {  // Edit profile, Backup/Restore, and Sign out: alw
     };
     const extBtn = el("button", {type: "button", className: "makebtn plain", textContent: "🧩 EXTENSION (.ZIP)", title: "Download the RemiDex Chrome Extension (.zip)"});
     extBtn.onclick = () => { location.href = "/companion.zip"; };
+    const copyTokBtn = el("button", {type: "button", className: "makebtn plain", textContent: "📋 COPY TOKEN", title: "Copy your current Companion Bearer token (for external tools like RemiScrolls ESO)"});
+    copyTokBtn.onclick = async () => {
+      copyTokBtn.disabled = true; showCompMsg("wait", "Reading Companion token…");
+      try {
+        const res = await fetch("/api/companion/token", {cache: "no-store"});
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || !body.token) throw new Error(body.error || `HTTP ${res.status}`);
+        let copied = false;
+        try { if (navigator.clipboard) { await navigator.clipboard.writeText(body.token); copied = true; } } catch {}
+        showCompMsg("ok", copied ? `✓ Copied Companion token (${body.token.slice(0, 8)}…) to clipboard.` : `Token: ${body.token}`);
+      } catch (err) {
+        showCompMsg("bad", err.message || "Could not read Companion token.");
+      } finally { copyTokBtn.disabled = false; }
+    };
     const repairBtn = el("button", {type: "button", className: "makebtn plain", textContent: "↻ RE-PAIR TOKEN", title: "Rotate your Companion token and sync with the Chrome Extension"});
     repairBtn.onclick = async () => {
       repairBtn.disabled = true; showCompMsg("wait", "Rotating Companion token…");
@@ -1930,7 +1944,7 @@ function profileButtons(p) {  // Edit profile, Backup/Restore, and Sign out: alw
       : !c.connected ? "○ Extension offline"
       : c.tab_open ? `● Extension connected${c.remilia_handle ? ` (~${c.remilia_handle})` : ""}`
       : "◐ Extension connected (open www.remilia.net tab)";
-    buttons.push(pwBtn, extBtn, repairBtn);
+    buttons.push(pwBtn, extBtn, copyTokBtn, repairBtn);
     compExtras.push(el("div", {className: "pd-msg", textContent: cState}), pwBox, pwMsg);
   }
   const out = el("button", {type: "button", className: "makebtn plain", textContent: "SIGN OUT", title: "Signs you out of RemiDex in this browser. Your bot keeps running."});

@@ -2410,6 +2410,27 @@ class Handler(BaseHTTPRequestHandler):
                 if sid is not None:
                     relay_hub.unregister(home.name, sid)
             return
+        if path == "/api/companion/chat" and self.command == "GET":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                since = int((qs.get("since") or ["0"])[0])
+            except (ValueError, TypeError):
+                since = 0
+            try:
+                limit = max(1, min(chat_mod.CHAT_KEEP, int((qs.get("limit") or ["50"])[0])))
+            except (ValueError, TypeError):
+                limit = 50
+            saved_chat = read_json(home / "dashboard" / "chat.json")
+            look_doc = read_json(home / "dashboard" / "look.json")
+            snap = chat_mod.format_chat_view(saved_chat, my_id=look_doc.get("userId"), limit=limit)
+            if since > 0:
+                snap["messages"] = [m for m in snap["messages"] if isinstance(m.get("id"), int) and m["id"] > since]
+            rc_doc = read_json(social.REMICAST_FILE)
+            rc_at = rc_doc.get("at")
+            remicast = None
+            if isinstance(rc_at, (int, float)) and not isinstance(rc_at, bool) and time.time() - rc_at <= 86400:
+                remicast = {"active": bool(rc_doc.get("active")), "channel": str(rc_doc.get("channel") or "").strip(), "at": rc_at}
+            return self.answer_json({"ok": True, "handle": home.name, **snap, "remicast": remicast})
         if self.command != "POST":
             return self.answer(405, b"Not allowed")
         raw = self.body(most=16 * 1024 * 1024 if path == "/api/companion/reply" else 256_000)

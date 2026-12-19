@@ -147,6 +147,7 @@ from remidex.chat import (  # noqa: F401
     REACTIONS,
     WS_STALE,
     apply_chat_ws,
+    format_chat_view,
     send_chat,
 )
 from remidex.gallery import (  # noqa: F401

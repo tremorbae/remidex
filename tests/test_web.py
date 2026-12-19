@@ -1188,6 +1188,17 @@ try:
        and saved_stream.get("url") == "https://www.remilia.net/stream/remicast",
        f"/api/companion/streaming requires Bearer, rejects bad payloads, and stores RemiCast status ({cookie_stream_post}, {bad_stream_st}, {good_stream[0]}, {saved_stream})")
 
+    cookie_chat_get = ask("/api/companion/chat", cookie=pw_cookie)[0]
+    get_chat = ask_ext("/api/companion/chat", tok3, origin=None)
+    get_since = ask_ext("/api/companion/chat?since=101", tok3, origin=None)
+    chat_body = json.loads(get_chat[2]) if get_chat[0] == 200 else {}
+    since_body = json.loads(get_since[2]) if get_since[0] == 200 else {}
+    ok(cookie_chat_get == 401 and get_chat[0] == 200 and chat_body.get("ok") is True and chat_body.get("handle") == "pw_user"
+       and len(chat_body.get("messages") or []) == 1 and chat_body["messages"][0]["id"] == 101
+       and chat_body["messages"][0]["roses"] == "silver" and (chat_body.get("remicast") or {}).get("channel") == "remicast"
+       and get_since[0] == 200 and since_body.get("messages") == [],
+       f"GET /api/companion/chat requires Bearer, returns formatted chat + remicast, and honors ?since= ({cookie_chat_get}, {get_chat[0]}, {chat_body}, {since_body})")
+
     # Security regressions on invite claiming & password setup
     web.add_invite("codeless_pw")
     web.add_invite("slot_hijack")

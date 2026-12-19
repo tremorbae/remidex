@@ -4,7 +4,7 @@
 import re
 import time
 
-from remidex.core import APP_DIR, DASH_DIR, as_dict, editing, log, read_json, someone_looking, write_json
+from remidex.core import APP_DIR, DASH_DIR, as_dict, editing, log, parse_user, read_json, someone_looking, write_json
 
 
 CHAT_FILE = DASH_DIR / "chat.json"  # the newest messages in RemiliaNET's global chat, for the dashboard
@@ -198,6 +198,78 @@ def note_result(item_id, result):
 
 
 REACTIONS = ("😹", "🤍", "👍", "😮", "🔥")  # the ones RemiliaNET's chat offers
+
+
+def format_chat_view(saved, my_id=None, pic_fn=None, video_fn=None, stale_after=60, limit=50):
+    """Formats a chat.json snapshot into UI/companion-ready messages, typing state, and mute metadata."""
+    saved = as_dict(saved)
+    chat = as_dict(saved.get("chat"))
+    everything = as_dict(chat.get("global"))
+    messages, users = as_dict(everything.get("messages")), as_dict(everything.get("users"))
+    roses = as_dict(everything.get("roses_tiers") or everything.get("rosesTiers"))
+    listed = lambda v: v if isinstance(v, list) else []  # noqa: E731
+    resolve_pic = pic_fn or (lambda _p: None)
+
+    def author(m):
+        u = as_dict(users.get(str(m.get("author_id"))))
+        handle, name, pic = parse_user(u) or (None, u.get("display_name") or u.get("displayName") or "SYSTEM", u.get("profile_pic_url") or u.get("pfpUrl"))
+        tier = roses.get(str(m.get("author_id")))
+        roses_tier = tier if isinstance(tier, str) and tier and tier != "none" else None
+        return {"handle": handle, "name": name, "color": u.get("color") if isinstance(u.get("color"), int) else None,
+                "pic": resolve_pic(pic), "roses": roses_tier}
+
+    def text(m):
+        return m.get("body") if isinstance(m.get("body"), str) else ""
+
+    def reactor(user_id):
+        u = as_dict(users.get(str(user_id)))
+        _, name, pic = parse_user(u, "Unknown") or (None, "Unknown", None)
+        return {"name": name, "pic": resolve_pic(pic), "mine": user_id == my_id}
+
+    shown = []
+    cap = max(1, min(CHAT_KEEP, int(limit) if isinstance(limit, int) else 50))
+    for message_id in listed(chat.get("message_ids"))[-cap:]:
+        m = as_dict(messages.get(str(message_id)))
+        if not m or m.get("is_deleted") is True:
+            continue
+        hash_banned = m.get("hash_banned") is True
+        replied = as_dict(messages.get(str(m.get("reply_to_message_id")))) if m.get("reply_to_message_id") else {}
+        reactions = [as_dict(r) for r in listed(m.get("reactions"))]
+        reactions = [{"emoji": e, "n": len(by), "mine": any(r.get("user_id") == my_id for r in by), "who": [reactor(r.get("user_id")) for r in by]}
+                     for e in REACTIONS if (by := [r for r in reactions if r.get("emoji") == e])]
+        raw_imgs = [i for i in listed(m.get("images")) if isinstance(i, dict) and i.get("url")] if not hash_banned else []
+        images = [{"src": src, "w": i.get("width"), "h": i.get("height")} for i in raw_imgs if (src := resolve_pic(i.get("url")))]
+        raw_video = as_dict(m.get("video")) if not hash_banned else {}
+        has_video = bool(isinstance(raw_video.get("url"), str) and raw_video.get("url"))
+        video = video_fn(raw_video, resolve_pic) if (has_video and video_fn) else None
+        entry = {
+            "id": message_id,
+            "at": (m.get("created_at") or 0) / 1000 if isinstance(m.get("created_at"), (int, float)) else 0,
+            **author(m),
+            "text": "" if hash_banned else text(m),
+            "images": images,
+            "images_count": len(raw_imgs),
+            "reactions": reactions,
+            "video": video,
+            "has_video": has_video,
+            "reply": {"name": author(replied)["name"], "text": text(replied)[:120]} if replied else None,
+        }
+        if hash_banned:
+            entry["hash_banned"] = True
+        shown.append(entry)
+
+    now_ts = time.time()
+    at = saved.get("at") if isinstance(saved.get("at"), (int, float)) else None
+    ws_at = saved.get("ws_at")
+    ws_live = isinstance(ws_at, (int, float)) and not isinstance(ws_at, bool) and now_ts - ws_at < WS_STALE
+    typing = []
+    for uid, ts in sorted(as_dict(saved.get("typing")).items(), key=lambda kv: kv[1] if isinstance(kv[1], (int, float)) else 0):
+        if uid != str(my_id) and isinstance(ts, (int, float)) and not isinstance(ts, bool) and now_ts - ts <= TYPING_TTL:
+            u = as_dict(users.get(str(uid)))
+            info = parse_user(u)
+            typing.append((info[0] if info else None) or u.get("display_name") or u.get("displayName") or f"user#{uid}")
+    muted_until = saved.get("muted_until") if isinstance(saved.get("muted_until"), (int, float)) and saved["muted_until"] > now_ts * 1000 else None
+    return {"at": at, "stale": not at or now_ts - at > stale_after, "ws": ws_live, "typing": typing[:3], "muted_until": muted_until, "messages": shown}
 
 
 def send_one(site, item, me):

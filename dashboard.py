@@ -365,62 +365,16 @@ def chat_view():
     its reactions."""
     saved = bot.read_json(bot.CHAT_FILE)
     my_id = bot.read_json(bot.DASH_DIR / "look.json").get("userId")  # (which reactions are yours)
-    chat = bot.as_dict(saved.get("chat"))
-    everything = bot.as_dict(chat.get("global"))
-    messages, users = bot.as_dict(everything.get("messages")), bot.as_dict(everything.get("users"))
-    roses = bot.as_dict(everything.get("roses_tiers") or everything.get("rosesTiers"))
 
-    def author(m):
-        u = bot.as_dict(users.get(str(m.get("author_id"))))
-        handle, name, pic = bot.parse_user(u) or (None, u.get("display_name") or u.get("displayName") or "SYSTEM", u.get("profile_pic_url") or u.get("pfpUrl"))
-        tier = roses.get(str(m.get("author_id")))
-        roses_tier = tier if isinstance(tier, str) and tier and tier != "none" else None
-        return {"handle": handle, "name": name, "color": u.get("color") if isinstance(u.get("color"), int) else None,
-                "pic": pic_link(pic), "roses": roses_tier}
-
-    def text(m):
-        return m.get("body") if isinstance(m.get("body"), str) else ""
-
-    def reactor(user_id):  # who reacted, for the card that shows when the reaction is pointed at (as on the site)
-        u = bot.as_dict(users.get(str(user_id)))
-        _, name, pic = bot.parse_user(u, "Unknown") or (None, "Unknown", None)
-        return {"name": name, "pic": pic_link(pic), "mine": user_id == my_id}
-
-    shown = []
-    for message_id in listed(chat.get("message_ids"))[-50:]:
-        m = bot.as_dict(messages.get(str(message_id)))
-        if not m or m.get("is_deleted") is True:
-            continue
-        hash_banned = m.get("hash_banned") is True
-        replied = bot.as_dict(messages.get(str(m.get("reply_to_message_id")))) if m.get("reply_to_message_id") else {}
-        reactions = [bot.as_dict(r) for r in listed(m.get("reactions"))]
-        reactions = [{"emoji": e, "n": len(by), "mine": any(r.get("user_id") == my_id for r in by), "who": [reactor(r.get("user_id")) for r in by]}
-                     for e in bot.REACTIONS if (by := [r for r in reactions if r.get("emoji") == e])]  # in the site's order
-        images = [{"src": src, "w": i.get("width"), "h": i.get("height")} for i in listed(m.get("images"))
-                  if isinstance(i, dict) and (src := pic_link(i.get("url")))] if not hash_banned else []
-        video = bot.as_dict(m.get("video")) if not hash_banned else {}
+    def _video(video, resolve_pic):
         clip = SITE_MEDIA.match(video.get("url")) if isinstance(video.get("url"), str) else None
-        entry = {"id": message_id, "at": (m.get("created_at") or 0) / 1000 if isinstance(m.get("created_at"), (int, float)) else 0,
-                 **author(m), "text": "" if hash_banned else text(m), "images": images, "reactions": reactions,
-                 "video": {"src": f"/rmedia/{clip[1]}", "poster": pic_link(video.get("thumbnail_url")), "w": video.get("width"), "h": video.get("height"),
-                           "animated": video.get("is_animated") is True} if clip else None,  # (a GIF comes as a looping video)
-                 "reply": {"name": author(replied)["name"], "text": text(replied)[:120]} if replied else None}
-        if hash_banned:
-            entry["hash_banned"] = True
-        shown.append(entry)
-    now_ts = time.time()
-    at = saved.get("at") if isinstance(saved.get("at"), (int, float)) else None
-    ws_at = saved.get("ws_at")
-    ws_live = isinstance(ws_at, (int, float)) and not isinstance(ws_at, bool) and now_ts - ws_at < bot.WS_STALE
-    typing = []
-    for uid, ts in sorted(bot.as_dict(saved.get("typing")).items(), key=lambda kv: kv[1] if isinstance(kv[1], (int, float)) else 0):
-        if uid != str(my_id) and isinstance(ts, (int, float)) and not isinstance(ts, bool) and now_ts - ts <= 8:
-            u = bot.as_dict(users.get(str(uid)))
-            info = bot.parse_user(u)
-            typing.append((info[0] if info else None) or u.get("display_name") or u.get("displayName") or f"user#{uid}")
-    muted_until = saved.get("muted_until") if isinstance(saved.get("muted_until"), (int, float)) and saved["muted_until"] > now_ts * 1000 else None
-    return {"at": at, "stale": not at or now_ts - at > CHAT_STALE, "ws": ws_live, "typing": typing[:3], "muted_until": muted_until,
-            "messages": shown, "outbox": chat_outbox(), "remicast": remicast_view()}
+        if not clip:
+            return None
+        return {"src": f"/rmedia/{clip[1]}", "poster": resolve_pic(video.get("thumbnail_url")),
+                "w": video.get("width"), "h": video.get("height"), "animated": video.get("is_animated") is True}
+
+    snap = bot.format_chat_view(saved, my_id=my_id, pic_fn=pic_link, video_fn=_video, stale_after=CHAT_STALE, limit=50)
+    return {**snap, "outbox": chat_outbox(), "remicast": remicast_view()}
 
 
 def chat_outbox():
