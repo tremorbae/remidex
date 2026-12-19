@@ -31,7 +31,7 @@ from remidex.core import (
     write_json,
 )
 from remidex.settings import current_settings, load_settings
-from remidex.state import cache_for_dashboard, keep_history, save_game
+from remidex.state import cache_for_dashboard, keep_history, refresh_cards, save_game
 from remidex.social import (
     PROFILE_EDIT_FILE,
     accept_requests,
@@ -131,19 +131,17 @@ def sync_game(site, state):
     if status != 200 or not isinstance(game, dict):
         return
     saved = read_json(GAME_FILE)
-    cards = saved.get("cards") if isinstance(saved.get("cards"), dict) else {}
-    if any(k not in cards for k in game.get("inventory") or {}):
-        cards_status, fresh = site.signed_api("GET", "/api/beetle/cards")
-        cards = fresh if cards_status == 200 and isinstance(fresh, dict) else cards
+    cards, cards_at, cards_refreshed = refresh_cards(site, game, saved, call=site.signed_api)
+    cards = cards if isinstance(cards, dict) else {}
     prev = saved.get("game") or {}
     craft_inputs = lambda g: (g.get("inventory") or {}, g.get("hammers") or [], bool(g.get("crafting_slot3_unlocked")))  # noqa: E731
     if craft_inputs(game) != craft_inputs(prev):
         state["craft_check_at"] = 0  # the bag or hammers changed: see what that makes possible now
         save_state(state)
     without_timers = lambda g: {k: v for k, v in g.items() if k != "cooldowns"}  # noqa: E731  (they count down on their own)
-    if without_timers(game) == without_timers(saved.get("game") or {}) and cards == saved.get("cards"):
+    if without_timers(game) == without_timers(saved.get("game") or {}) and cards == saved.get("cards") and not cards_refreshed:
         return  # nothing's changed: nothing to save, and nothing for the dashboard to redraw
-    save_game(game, cards, outside=True)
+    save_game(game, cards, outside=True, cards_fetched_at=cards_at)
 
 
 def wait_and_watch(site, state, seconds):

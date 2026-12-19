@@ -47,7 +47,7 @@ from remidex.recipes import (
 )
 from remidex.says import SCREEN, craft_says
 from remidex.settings import current_settings
-from remidex.state import save_game
+from remidex.state import refresh_cards, save_game
 from remidex.beetle import beetle_action
 
 
@@ -255,17 +255,16 @@ def beetlecraft(site, state, settings):
     if not picked and time.time() < (state.get("craft_check_at") or 0):
         return
     status, game = _get_json(site, "/api/beetle/user")
-    cards_status, cards = _get_json(site, "/api/beetle/cards")
-    if cards_status != 200 or not isinstance(cards, dict):
-        cached_cards = (read_json(GAME_FILE) or {}).get("cards")
-        if isinstance(cached_cards, dict) and cached_cards:
-            cards_status, cards = 200, cached_cards
+    saved_game = read_json(GAME_FILE) if isinstance(game, dict) else {}
+    cards, cards_at, _ = refresh_cards(site, game, saved=saved_game, call=lambda _m, p: _get_json(site, p),
+                                       force=not saved_game.get("cards_fetched_at")) if isinstance(game, dict) else (None, None, False)
+    cards_status = 200 if isinstance(cards, dict) else 0
     if status != 200 or cards_status != 200 or not isinstance(game, dict) or not isinstance(cards, dict):
         log(f"BeetleCraft: couldn't load the game (HTTP {status}/{cards_status}).")
         state["craft_check_at"] = time.time() + CRAFT_RETRY
         save_state(state)
         return
-    save_game(game, cards, outside=True)
+    save_game(game, cards, outside=True, cards_fetched_at=cards_at)
     book = recipe_book()[0]
     learn_from_log(Bag(game, cards))
     off = state.setdefault("craft_off", {})  # recipe label -> until when it's switched off
@@ -304,7 +303,7 @@ def beetlecraft(site, state, settings):
                 inv = dict(game.get("inventory") or {})
                 inv[KEY] = max(0, (inv.get(KEY) or 0) - 1)
                 game = {**game, "crafting_slot3_unlocked": True, "inventory": inv}
-            save_game(game, cards)
+            save_game(game, cards, cards_fetched_at=cards_at)
             save_state(state)
             log("BeetleCraft: unlocked crafting slot 3 with the BeetleBoy Key.")
             crafted += 1
@@ -367,7 +366,7 @@ def beetlecraft(site, state, settings):
         state.pop("craft_failures", None)
         log_screen(bag, cards, mode, items, hammer, body, sacrifice)
         game = body["user"] if isinstance(body.get("user"), dict) else game
-        save_game(game, cards)
+        save_game(game, cards, cards_fetched_at=cards_at)
         note_make_done(state, settings, Bag(game, cards), book)
         crafted += 1
         save_state(state)

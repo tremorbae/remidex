@@ -20,6 +20,7 @@ from remidex.core import (
     FEED_US_FILE,
     ICONS_PER_RUN,
     PEOPLE_PICS,
+    REMICAST_FILE,
     SHARED_DIR,
     SITE,
     STATE_FILE,
@@ -41,6 +42,7 @@ from remidex.state import read_notes, save_picture
 
 
 FEED_URL = SITE + "/api/activityFeed"
+STREAM_URL = SITE + "/api/streaming/status/stream"
 EVERYONE_FILE = APP_DIR / "everyone.json"  # everyone discovered so far, and who has been crawled
 PROFILE_EDIT_FILE = APP_DIR / "profile_edit.json"  # a profile change asked for on the dashboard, and how making it went
 MY_ACHIEVEMENTS_FILE = DASH_DIR / "remilia_achievements.json"  # your RemiliaNET achievements, as your profile shows them
@@ -625,6 +627,64 @@ def share_feed(events, now, recent, fanout=True):
 
 _feed_lock = threading.Lock()
 _feed_running = False
+_stream_lock = threading.Lock()
+_stream_running = False
+_STREAM_COMPARE_KEYS = ("active", "channel", "url")
+
+
+def save_streaming(info, now=None):
+    """Stores sanitized RemiCast livestream status in REMICAST_FILE. Returns the saved dict or None."""
+    if not isinstance(info, dict):
+        return None
+    ts = float(now if isinstance(now, (int, float)) else time.time())
+    active = bool(info.get("is_active") if "is_active" in info else info.get("active"))
+    raw_ch = info.get("channel_name") if "channel_name" in info else info.get("channel")
+    channel = str(raw_ch).strip()[:120] if isinstance(raw_ch, str) else ""
+    raw_url = info.get("embed_url") if "embed_url" in info else info.get("url")
+    url = ""
+    if isinstance(raw_url, str) and raw_url.strip():
+        cand = raw_url.strip()[:512]
+        if urllib.parse.urlsplit(cand).scheme == "https":
+            url = cand
+    doc = {"active": active, "channel": channel, "url": url, "at": ts}
+    prev = read_json(REMICAST_FILE)
+    same = all(prev.get(k) == doc[k] for k in _STREAM_COMPARE_KEYS)
+    if same and isinstance(prev.get("at"), (int, float)) and ts - prev["at"] < 120:
+        return prev
+    write_json(REMICAST_FILE, doc)
+    return doc
+
+
+def _read_sse_loop(url, timeout, on_events, stop_flag_getter, stop_flag_clearer, label="feed", quiet_codes=()):
+    """Shared SSE reader loop for /api/activityFeed and /api/streaming/status/stream."""
+    drops = 0
+    try:
+        while stop_flag_getter():
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/event-stream"})
+                with urllib.request.urlopen(request, timeout=timeout) as stream:
+                    drops = 0
+                    for raw in stream:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            payload = json.loads(line[5:])
+                        except ValueError:
+                            continue
+                        on_events(payload)
+            except socket.timeout:
+                time.sleep(FEED_RECONNECT)
+                continue
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                drops += 1
+                code = getattr(e, "code", None)
+                wait = min(300, FEED_RECONNECT * (2 ** min(drops - 1, 5))) if (code in (429, 500, 502, 503, 504) or drops > 1) else FEED_RECONNECT
+                if code not in quiet_codes and (drops > 1 or not isinstance(e, ConnectionResetError)):
+                    log(f"{label}: disconnected ({e}), reconnecting in {wait}s")
+                time.sleep(wait)
+    finally:
+        stop_flag_clearer()
 
 
 def watch_feed():
@@ -636,7 +696,6 @@ def watch_feed():
         if _feed_running:
             return
         _feed_running = True
-    drops = 0  # disconnects since the feed last connected
     recent = collections.deque(maxlen=FEED_SHOWN)  # the newest events, for the dashboard's RemiliaNET Activity
     try:
         existing = read_json(REMILIA_FEED_FILE).get("events") or []
@@ -644,35 +703,40 @@ def watch_feed():
             recent.extend(e for e in existing if isinstance(e, dict))
     except Exception:
         pass
-    try:
-        while True:
-            try:
-                request = urllib.request.Request(FEED_URL, headers={"User-Agent": USER_AGENT, "Accept": "text/event-stream"})
-                with urllib.request.urlopen(request, timeout=FEED_IDLE_TIMEOUT) as stream:
-                    drops = 0
-                    for raw in stream:
-                        line = raw.decode("utf-8", "replace").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        try:
-                            events = json.loads(line[5:])
-                            events = events if isinstance(events, list) else [events]
-                        except ValueError:
-                            continue  # one garbled message: skip it, keep the connection
-                        share_feed(events, time.time(), recent)
-            except socket.timeout:
-                time.sleep(FEED_RECONNECT)
-                continue  # a quiet feed; just reconnect
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                drops += 1
-                code = getattr(e, "code", None)
-                wait = min(300, FEED_RECONNECT * (2 ** min(drops - 1, 5))) if (code in (429, 500, 502, 503, 504) or drops > 1) else FEED_RECONNECT
-                if drops > 1 or not isinstance(e, ConnectionResetError):  # the site drops the stream now and then; that alone isn't news
-                    log(f"feed: disconnected ({e}), reconnecting in {wait}s")
-                time.sleep(wait)
-    finally:
+    def _clear():
+        global _feed_running
         with _feed_lock:
             _feed_running = False
+    _read_sse_loop(
+        FEED_URL,
+        FEED_IDLE_TIMEOUT,
+        lambda payload: share_feed(payload if isinstance(payload, list) else [payload], time.time(), recent),
+        lambda: _feed_running,
+        _clear,
+        label="feed",
+    )
+
+
+def watch_streaming():
+    """Runs in the background to mirror /api/streaming/status/stream into REMICAST_FILE."""
+    global _stream_running
+    with _stream_lock:
+        if _stream_running:
+            return
+        _stream_running = True
+    def _clear():
+        global _stream_running
+        with _stream_lock:
+            _stream_running = False
+    _read_sse_loop(
+        STREAM_URL,
+        FEED_IDLE_TIMEOUT,
+        lambda payload: save_streaming(payload[-1] if isinstance(payload, list) and payload else payload),
+        lambda: _stream_running,
+        _clear,
+        label="remicast",
+        quiet_codes=(403, 404),
+    )
 
 
 def view_profile(site, handle):

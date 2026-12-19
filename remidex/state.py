@@ -13,8 +13,10 @@ import quests
 import store
 from remidex import relay
 from remidex.core import (
+    CARDS_REFRESH,
     DASH_DIR,
     GAME_FILE,
+    GIFTS_FILE,
     ICONS_PER_RUN,
     LOG_FILE,
     PEOPLE_PICS,
@@ -37,7 +39,98 @@ def quest_title(quest_id):
     return next((q[2] for q in quests.QUESTS if q[1] == quest_id), quest_id)
 
 
-def save_game(game, cards=None, outside=False):
+def _game_item_keys(game):
+    """Item/beetle slugs referenced by a BeetleBoy /api/beetle/user payload."""
+    if not isinstance(game, dict):
+        return set()
+    inv = game.get("inventory")
+    keys = {k for k in inv if isinstance(k, str) and k} if isinstance(inv, dict) else set()
+    for field in ("discovered", "beetles"):
+        val = game.get(field)
+        if isinstance(val, dict):
+            keys.update(k for k in val if isinstance(k, str) and k)
+        elif isinstance(val, list):
+            keys.update(k for k in val if isinstance(k, str) and k)
+    return keys
+
+
+def _invalidate_changed_card_assets(old_cards, new_cards):
+    """Removes cached icon/art files when RemiliaNET updates an existing card's asset paths."""
+    if not (isinstance(old_cards, dict) and isinstance(new_cards, dict)):
+        return
+    icons, art = DASH_DIR / "icons", DASH_DIR / "cards"
+    missing_file = DASH_DIR / "missing.json"
+    missing = read_json(missing_file)
+    missing_changed = False
+    for key, card in new_cards.items():
+        if not isinstance(key, str) or not key.replace("_", "").isalnum() or not isinstance(card, dict):
+            continue
+        prev = old_cards.get(key)
+        if not isinstance(prev, dict):
+            continue
+        for field, local in (("icon", icons / f"{key}.png"), ("character", art / f"{key}.char"), ("background", art / f"{key}.bg")):
+            new_path, old_path = card.get(field), prev.get(field)
+            if isinstance(new_path, str) and new_path != old_path:
+                try:
+                    local.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                for p in (old_path, new_path):
+                    if isinstance(p, str) and p in missing:
+                        missing.pop(p, None)
+                        missing_changed = True
+    if missing_changed:
+        write_json(missing_file, missing)
+
+
+def _note_game_gift(game):
+    """Records seasonal gift metadata from /api/beetle/user if present without overwriting fresh companion DOM state."""
+    if not isinstance(game, dict):
+        return
+    raw = game.get("gift") if "gift" in game else game.get("present")
+    if not isinstance(raw, (dict, bool)):
+        return
+    cur = read_json(GIFTS_FILE)
+    if cur.get("source") == "companion" and time.time() - (cur.get("at") or 0) < 120:
+        return
+    if isinstance(raw, bool):
+        gift = {"present": raw, "ready": False, "label": "Christmas Gift", "description": "Not yet!"} if raw else {"present": False, "ready": False}
+    else:
+        opened = bool(raw.get("opened") or raw.get("unwrapped"))
+        ready = bool(raw.get("canOpen") or raw.get("ready") or raw.get("openable")) and not opened
+        gift = {
+            "present": not opened,
+            "ready": ready,
+            "label": str(raw.get("label") or raw.get("name") or "Holiday Gift")[:80],
+            "description": str(raw.get("description") or raw.get("status") or ("" if ready else "Not yet!"))[:160],
+            "url": "https://www.remilia.net/home",
+        }
+    write_json(GIFTS_FILE, {"gift": gift, "source": "game", "at": time.time()})
+
+
+def refresh_cards(site, game, saved=None, call=None, force=False):
+    """Refreshes /api/beetle/cards when empty, older than CARDS_REFRESH (24h), when season/version changes,
+    or when the game references items/beetles not present in the cached cards.
+    Returns (cards_dict_or_None, cards_fetched_at_or_None, refreshed_bool)."""
+    saved = saved if isinstance(saved, dict) else read_json(GAME_FILE)
+    cached = saved.get("cards") if isinstance(saved.get("cards"), dict) else {}
+    cards_at = saved.get("cards_fetched_at")
+    cards_at = cards_at if isinstance(cards_at, (int, float)) and not isinstance(cards_at, bool) else 0
+    prev_game = saved.get("game") if isinstance(saved.get("game"), dict) else {}
+    now = time.time()
+    stale = not cached or not cards_at or now - cards_at >= CARDS_REFRESH
+    season_changed = isinstance(game, dict) and (game.get("season") != prev_game.get("season") or game.get("version") != prev_game.get("version"))
+    missing_item = any(k not in cached for k in _game_item_keys(game))
+    if not (force or stale or season_changed or missing_item):
+        return cached, cards_at, False
+    api_call = call or getattr(site, "signed_api", site.api)
+    status, fresh = api_call("GET", "/api/beetle/cards")
+    if 200 <= status < 300 and isinstance(fresh, dict) and (fresh or not cached):
+        return fresh, time.time(), True
+    return (cached if cached else None), (cards_at or None), False
+
+
+def save_game(game, cards=None, outside=False, cards_fetched_at=None):
     """Keeps the latest BeetleBoy state (and item cards, when known) for the dashboard, and notes level-ups.
     outside: what changed since the last one wasn't done by the bot (it's a fresh read of the game), so crafts you made
     on RemiliaNET yourself are worked out from it (see note_outside_crafts)."""
@@ -49,7 +142,23 @@ def save_game(game, cards=None, outside=False):
             note_outside_crafts(saved["game"], game, {**(saved.get("cards") or {}), **(cards if isinstance(cards, dict) else {})})
         except Exception as e:  # a guess must never get in the way of saving the game
             log(f"BeetleCraft: couldn't work out what you made on RemiliaNET ({e}).")
-    write_json(GAME_FILE, {"game": game, "fetched_at": time.time(), "cards": cards if isinstance(cards, dict) else saved.get("cards", {})})
+    if isinstance(cards, dict) and isinstance(saved.get("cards"), dict):
+        _invalidate_changed_card_assets(saved.get("cards"), cards)
+    next_cards = cards if isinstance(cards, dict) else saved.get("cards", {})
+    prev_cards_at = saved.get("cards_fetched_at")
+    if isinstance(cards_fetched_at, (int, float)) and not isinstance(cards_fetched_at, bool):
+        next_cards_at = cards_fetched_at
+    elif isinstance(prev_cards_at, (int, float)) and not isinstance(prev_cards_at, bool):
+        next_cards_at = prev_cards_at
+    elif isinstance(cards, dict) and cards:
+        next_cards_at = time.time()
+    else:
+        next_cards_at = None
+    payload = {"game": game, "fetched_at": time.time(), "cards": next_cards}
+    if next_cards_at is not None:
+        payload["cards_fetched_at"] = next_cards_at
+    write_json(GAME_FILE, payload)
+    _note_game_gift(game)
     level, xp, before = game.get("level"), game.get("xp"), (saved.get("game") or {}).get("level")
     if not (isinstance(level, int) and isinstance(xp, int)):
         return

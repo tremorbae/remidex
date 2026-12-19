@@ -24,9 +24,12 @@ GALLERY_FILES = APP_DIR / "gallery_files"  # staged image/video files waiting to
 ADDRESS = os.environ.get("REMIDEX_ADDRESS") or "https://remidex.xyz"  # the website
 LOGIN_HELP = f"To sign in again, open RemiDex ({ADDRESS})"
 DASH_DIR = APP_DIR / "dashboard"  # your theme, profile picture and item icons, for the dashboard
+GIFTS_FILE = DASH_DIR / "gifts.json"  # RemiliaNET holiday gift prompt status (companion DOM / game snapshot)
+REMICAST_FILE = SHARED_DIR / "remicast.json"  # RemiCast livestream status shared across dashboards
 PEOPLE_PICS = DASH_DIR / "viewers"  # profile pictures for the dashboard's activity: who viewed you, and who was poked
 ICONS_PER_RUN = 25  # item icons fetched per run, so a big inventory fills in over a few runs
 VIEWS_KEPT = 300
+CARDS_REFRESH = 24 * 3600  # re-fetch /api/beetle/cards daily so seasonal releases/art updates propagate
 
 
 

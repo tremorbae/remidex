@@ -368,12 +368,15 @@ def chat_view():
     chat = bot.as_dict(saved.get("chat"))
     everything = bot.as_dict(chat.get("global"))
     messages, users = bot.as_dict(everything.get("messages")), bot.as_dict(everything.get("users"))
+    roses = bot.as_dict(everything.get("roses_tiers") or everything.get("rosesTiers"))
 
     def author(m):
         u = bot.as_dict(users.get(str(m.get("author_id"))))
         handle, name, pic = bot.parse_user(u) or (None, u.get("display_name") or u.get("displayName") or "SYSTEM", u.get("profile_pic_url") or u.get("pfpUrl"))
+        tier = roses.get(str(m.get("author_id")))
+        roses_tier = tier if isinstance(tier, str) and tier and tier != "none" else None
         return {"handle": handle, "name": name, "color": u.get("color") if isinstance(u.get("color"), int) else None,
-                "pic": pic_link(pic)}
+                "pic": pic_link(pic), "roses": roses_tier}
 
     def text(m):
         return m.get("body") if isinstance(m.get("body"), str) else ""
@@ -388,21 +391,36 @@ def chat_view():
         m = bot.as_dict(messages.get(str(message_id)))
         if not m or m.get("is_deleted") is True:
             continue
+        hash_banned = m.get("hash_banned") is True
         replied = bot.as_dict(messages.get(str(m.get("reply_to_message_id")))) if m.get("reply_to_message_id") else {}
         reactions = [bot.as_dict(r) for r in listed(m.get("reactions"))]
         reactions = [{"emoji": e, "n": len(by), "mine": any(r.get("user_id") == my_id for r in by), "who": [reactor(r.get("user_id")) for r in by]}
                      for e in bot.REACTIONS if (by := [r for r in reactions if r.get("emoji") == e])]  # in the site's order
         images = [{"src": src, "w": i.get("width"), "h": i.get("height")} for i in listed(m.get("images"))
-                  if isinstance(i, dict) and (src := pic_link(i.get("url")))]
-        video = bot.as_dict(m.get("video"))
+                  if isinstance(i, dict) and (src := pic_link(i.get("url")))] if not hash_banned else []
+        video = bot.as_dict(m.get("video")) if not hash_banned else {}
         clip = SITE_MEDIA.match(video.get("url")) if isinstance(video.get("url"), str) else None
-        shown.append({"id": message_id, "at": (m.get("created_at") or 0) / 1000 if isinstance(m.get("created_at"), (int, float)) else 0,
-                      **author(m), "text": text(m), "images": images, "reactions": reactions,
-                      "video": {"src": f"/rmedia/{clip[1]}", "poster": pic_link(video.get("thumbnail_url")), "w": video.get("width"), "h": video.get("height"),
-                                "animated": video.get("is_animated") is True} if clip else None,  # (a GIF comes as a looping video)
-                      "reply": {"name": author(replied)["name"], "text": text(replied)[:120]} if replied else None})
+        entry = {"id": message_id, "at": (m.get("created_at") or 0) / 1000 if isinstance(m.get("created_at"), (int, float)) else 0,
+                 **author(m), "text": "" if hash_banned else text(m), "images": images, "reactions": reactions,
+                 "video": {"src": f"/rmedia/{clip[1]}", "poster": pic_link(video.get("thumbnail_url")), "w": video.get("width"), "h": video.get("height"),
+                           "animated": video.get("is_animated") is True} if clip else None,  # (a GIF comes as a looping video)
+                 "reply": {"name": author(replied)["name"], "text": text(replied)[:120]} if replied else None}
+        if hash_banned:
+            entry["hash_banned"] = True
+        shown.append(entry)
+    now_ts = time.time()
     at = saved.get("at") if isinstance(saved.get("at"), (int, float)) else None
-    return {"at": at, "stale": not at or time.time() - at > CHAT_STALE, "messages": shown, "outbox": chat_outbox()}
+    ws_at = saved.get("ws_at")
+    ws_live = isinstance(ws_at, (int, float)) and not isinstance(ws_at, bool) and now_ts - ws_at < bot.WS_STALE
+    typing = []
+    for uid, ts in sorted(bot.as_dict(saved.get("typing")).items(), key=lambda kv: kv[1] if isinstance(kv[1], (int, float)) else 0):
+        if uid != str(my_id) and isinstance(ts, (int, float)) and not isinstance(ts, bool) and now_ts - ts <= 8:
+            u = bot.as_dict(users.get(str(uid)))
+            info = bot.parse_user(u)
+            typing.append((info[0] if info else None) or u.get("display_name") or u.get("displayName") or f"user#{uid}")
+    muted_until = saved.get("muted_until") if isinstance(saved.get("muted_until"), (int, float)) and saved["muted_until"] > now_ts * 1000 else None
+    return {"at": at, "stale": not at or now_ts - at > CHAT_STALE, "ws": ws_live, "typing": typing[:3], "muted_until": muted_until,
+            "messages": shown, "outbox": chat_outbox(), "remicast": remicast_view()}
 
 
 def chat_outbox():
@@ -692,7 +710,7 @@ _feed_start_lock = threading.Lock()
 
 
 def ensure_feed_watcher():
-    """Ensure the background activity feed watcher is running when standalone."""
+    """Ensure background activity feed and RemiCast stream watchers are running when standalone."""
     global _feed_started
     if os.environ.get("REMIDEX_NO_FEED_WATCH") == "1":
         return
@@ -700,6 +718,32 @@ def ensure_feed_watcher():
         if not _feed_started:
             _feed_started = True
             threading.Thread(target=social.watch_feed, daemon=True).start()
+            threading.Thread(target=social.watch_streaming, daemon=True).start()
+
+
+def remicast_view():
+    """RemiCast livestream status cached from /api/streaming/status/stream."""
+    doc = bot.read_json(bot.REMICAST_FILE)
+    at = doc.get("at")
+    if not doc or not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > 86400:
+        return None
+    if not doc.get("active"):
+        return {"active": False, "channel": "", "url": "", "at": at}
+    raw_url = doc.get("url")
+    url = raw_url if isinstance(raw_url, str) and raw_url.startswith("https://") else ""
+    return {"active": True, "channel": str(doc.get("channel") or "").strip(), "url": url, "at": at}
+
+
+def gift_view():
+    """Holiday gift prompt status reported by Companion DOM observer or BeetleBoy snapshot."""
+    doc = bot.read_json(bot.GIFTS_FILE)
+    gift = bot.as_dict(doc.get("gift"))
+    at = doc.get("at")
+    if not gift.get("present") or not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > 86400:
+        return None
+    url = gift.get("url") if isinstance(gift.get("url"), str) and gift["url"].startswith("https://www.remilia.net/") else "https://www.remilia.net/home"
+    return {"present": True, "ready": bool(gift.get("ready")), "label": str(gift.get("label") or "Holiday Gift"),
+            "description": str(gift.get("description") or ""), "url": url, "at": at}
 
 
 def remilia_activity():
@@ -729,7 +773,7 @@ def remilia_activity():
                 else:
                     at = 0
             shown.append({"at": at, "type": e["type"], "people": people})
-    return {"events": shown}
+    return {"events": shown, "remicast": remicast_view()}
 
 
 def trophy_case(fresh=False):
@@ -1634,7 +1678,7 @@ def live_version():
     """A mark of everything the dashboard shows (the log, the game, settings, who's poked you...): it changes whenever any
     of that does, so the page can update the moment something happens."""
     files = [LOG_FILE, bot.GAME_FILE, bot.STATE_FILE, bot.OVERRIDES_FILE, bot.STATUS_FILE, bot.CRAFT_NOW_FILE, bot.FEED_US_FILE, bot.CRAFT_STATS_FILE, bot.REMOVED_FILE,
-             bot.PROFILE_EDIT_FILE, bot.CLAIM_FILE, bot.MY_ACHIEVEMENTS_FILE, bot.MY_PROFILE_FILE, bot.REMILIA_FEED_FILE, bot.CHAT_FILE, bot.CHAT_OUT_FILE,
+             bot.PROFILE_EDIT_FILE, bot.CLAIM_FILE, bot.MY_ACHIEVEMENTS_FILE, bot.MY_PROFILE_FILE, bot.REMILIA_FEED_FILE, bot.REMICAST_FILE, bot.GIFTS_FILE, bot.CHAT_FILE, bot.CHAT_OUT_FILE,
              bot.GALLERY_QUEUE_FILE, bot.DASH_DIR / "look.json", bot.DASH_DIR / "social.json", bot.DASH_DIR / "views.json", bot.DASH_DIR / "quests.json"]
     return tuple(bot.stamp(f) for f in files)
 
@@ -1656,19 +1700,21 @@ def with_live_pokes(social, pics):
     yet (they're read every few minutes): shown at once, and left out once the notification arrives."""
     now, have = time.time(), {}
     for n in social:
-        if n["type"] == "poke":
+        if n["type"] in ("poke", "snowball", "snowballed"):
             have[n["handle"]] = max(have.get(n["handle"], 0), n["at"] or 0)
     extra = []
     for e in bot.read_json(bot.FEED_US_FILE).get("events") or []:
         at = e.get("seen_at") or 0
         info = bot.parse_user(e.get("from"))
-        if e.get("type") != "poke" or not info:
+        etype = e.get("type")
+        if etype not in ("poke", "snowball", "snowballed") or not info:
             continue
         handle, name, _ = info
         if now - at > 1800 or have.get(handle, 0) >= at - 60:
             continue
         have[handle] = at
-        extra.append({"id": f"feed-{e.get('id')}", "type": "poke", "handle": handle, "name": name, "count": 1, "at": at, "state": "unread",
+        kind = "snowball" if etype in ("snowball", "snowballed") else "poke"
+        extra.append({"id": f"feed-{e.get('id')}", "type": kind, "handle": handle, "name": name, "count": 1, "at": at, "state": "unread",
                       "mutual": None, "pic": handle in pics})
     return social + extra
 
@@ -1710,6 +1756,8 @@ def status(_companion=None):
         "jobs": running_jobs(),
         "needs_login": bool(state.get("needs_login")) or (not relay.active() and not browser.COOKIES_FILE.exists()),
         "companion": comp,
+        "remicast": remicast_view(),
+        "gift": gift_view(),
         "handle": state.get("handle"),
         "pokes": {"next_at": state.get("next_slot_at"), "friends": len(listed(state.get("friends")))},
         "today": today_counts(),

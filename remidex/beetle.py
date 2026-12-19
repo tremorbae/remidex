@@ -5,7 +5,7 @@ import random
 import time
 
 from remidex.core import APP_DIR, BEETLE_RETRY, DELAY, GAME_FILE, STATE_FILE, editing, http_error, log, read_json, save_state, write_json
-from remidex.state import note_level, save_game
+from remidex.state import note_level, refresh_cards, save_game
 
 
 HUNT_COST = 20  # cheese per hunt
@@ -106,16 +106,15 @@ def play_beetleboy(site, state, settings):
         state["beetle_check_at"] = time.time() + BEETLE_RETRY
         save_state(state)
         return
-    cards = None
-    if not read_json(GAME_FILE).get("cards"):
-        cards_status, cards = call("GET", "/api/beetle/cards")
-        cards = cards if cards_status == 200 and isinstance(cards, dict) else None  # (an error answer isn't your cards)
-    save_game(game, cards, outside=True)
+    saved = read_json(GAME_FILE)
+    cards, cards_at, _ = refresh_cards(site, game, saved, call=call)
+    save_game(game, cards, outside=True, cards_fetched_at=cards_at)
     retry_at = state.setdefault("beetle_retry_at", {})
 
     def ready(action):
         return action in enabled and not (game.get("cooldowns") or {}).get(action) and retry_at.get(action, 0) <= time.time()
 
+    acted = False
     claims = [a for a in ("claimUBC", "catchBeetle", "junkFaucet") if ready(a)]  # cheese first, so hunts can spend it
     for action in claims:
         game, error = claim(site, action, game)
@@ -123,6 +122,7 @@ def play_beetleboy(site, state, settings):
             retry_at[action] = time.time() + BEETLE_RETRY
             log(f"BeetleBoy: {action} refused ({error}); trying again in {BEETLE_RETRY // 60} minutes.")
         else:
+            acted = True
             retry_at.pop(action, None)
             state["craft_check_at"] = 0  # new items: see what they make now, not at the next craft check
         save_state(state)
@@ -136,14 +136,17 @@ def play_beetleboy(site, state, settings):
             retry_at["beetleHunt"] = time.time() + BEETLE_RETRY
             log(f"BeetleBoy: hunt refused ({error}); trying again in {BEETLE_RETRY // 60} minutes.")
             break
+        acted = True
         state["craft_check_at"] = 0
         save_state(state)
         if hunts_left(game):
             site.wait(random.uniform(*HUNT_GAP))
 
+    if acted:
+        cards, cards_at, _ = refresh_cards(site, game, {"game": game, "cards": cards or {}, "cards_fetched_at": cards_at}, call=call)
     state["beetle_check_at"] = time.time() + next_beetle_check(game, retry_at, enabled)
     save_state(state)
-    save_game(game)
+    save_game(game, cards, cards_fetched_at=cards_at)
 
 
 def claims_waiting(path=None):
@@ -166,6 +169,7 @@ def claim_now(site, state):
         errors = dict.fromkeys(asked, f"couldn't load the game (HTTP {status})")
     else:
         save_game(game, outside=True)  # (a fresh look: anything you did on RemiliaNET since is worked out from it)
+        claimed_any = False
         for action in [a for a in CLAIMS if a in asked]:  # cheese first, so a hunt can spend it
             if action == "beetleHunt" and not hunts_left(game):
                 errors[action] = f"it takes {HUNT_COST} cheese" if (game.get("inventory") or {}).get("cheese", 0) < HUNT_COST else "hunting is recharging"
@@ -179,9 +183,13 @@ def claim_now(site, state):
             if errors[action]:
                 log(f"BeetleBoy: {action} refused ({errors[action]}).")
             else:
+                claimed_any = True
                 state["craft_check_at"] = 0  # new items: see what they make now, not at the next craft check
             site.wait(DELAY)
-        save_game(game)
+        cards, cards_at = None, None
+        if claimed_any:
+            cards, cards_at, _ = refresh_cards(site, game, read_json(GAME_FILE), call=site.signed_api)
+        save_game(game, cards, cards_fetched_at=cards_at)
         save_state(state)
     with editing(CLAIM_FILE):
         claims = read_json(CLAIM_FILE)

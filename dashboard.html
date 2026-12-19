@@ -453,6 +453,20 @@
   .rfeed .act .glyph { display: inline-grid; width: 18px; height: 18px; vertical-align: -4px; margin: 0 4px 0 2px; font-size: 11px; }
   .rfeed .rnote { display: block; padding: 10px 14px; color: var(--text-2); font-size: 12px; }
   .rfeed > div { position: relative; }
+  .rfeed .rose { display: inline-flex; align-items: center; gap: 2px; margin-right: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: #d63a6222; color: #b82248; border: 1px solid #d63a6244; vertical-align: 1px; }
+  [data-theme=dark] .rfeed .rose { background: #e84b7328; color: #ff8fad; border-color: #e84b7355; }
+  .rfeed .chash { font-style: italic; color: var(--text-2); }
+  .ctyping { font-size: 11px; color: var(--text-2); margin-bottom: 5px; font-style: italic; }
+  .rbadges { margin-left: auto; display: flex; align-items: center; gap: 6px; padding-right: 8px; }
+  .rbadges .chip, .rbadges .headbtn { margin: 0; height: 24px; text-decoration: none; display: inline-flex; align-items: center; gap: 5px; }
+  .chip.live { border-color: #d6372b88; background: #d6372b1a; color: #b5241a; font-weight: 700; }
+  [data-theme=dark] .chip.live { background: #ff544824; color: #ff9a92; border-color: #ff544866; }
+  .chip.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #e53935; box-shadow: 0 0 6px #e53935; }
+  .chip.gift { border-color: #d69d2b88; background: #e8aa2d22; color: #7a4f00; font-weight: 700; }
+  .chip.gift.muted { opacity: .68; font-weight: 500; }
+  [data-theme=dark] .chip.gift { background: #ffbf3c22; color: #ffd475; border-color: #ffbf3c55; }
+  .chip.ws { font-size: 10px; opacity: .78; }
   .rfeed .rbar { position: absolute; top: 2px; right: 10px; z-index: 1; display: none; gap: 1px; padding: 2px 3px; border: 1px solid var(--border-light);
     border-radius: 8px; background: var(--surface-1); box-shadow: 0 2px 6px #0002; }
   .rfeed > div:hover .rbar { display: flex; }
@@ -931,10 +945,11 @@
         <div class="feed" id="log"></div>
       </section>
       <section class="module grow half" id="remilia">
-        <div class="header"><div class="tabs" id="rtabs"></div></div>
+        <div class="header"><div class="tabs" id="rtabs"></div><div class="rbadges"><a class="chip live" id="remicastBadge" href="https://www.remilia.net/remicast" target="_blank" rel="noopener" hidden></a><a class="chip gift" id="giftBadge" href="https://www.remilia.net/home" target="_blank" rel="noopener" hidden></a><span class="chip ws" id="chatWsChip" hidden>WS</span></div></div>
         <div class="feed rfeed" id="rfeed"></div>
         <div class="composer" id="composer">
           <div class="mlist" id="mlist" hidden></div>
+          <div class="ctyping" id="ctyping" hidden></div>
           <div class="cextra" id="cextra"></div>
           <div class="crow"><button class="cbtn" type="button" id="cfile" title="Add pictures (up to 4) or a video">📎</button>
             <textarea id="ctext" rows="1" maxlength="4000" placeholder="Message the global chat"></textarea>
@@ -1318,6 +1333,7 @@ function render(full = true) {
     banner.textContent = "RemiDex's server is starting up. Your bot carries on in a minute.";
   }
   if ($("pdrop").classList.contains("open")) renderProfile();
+  updateRemiliaBadges(data.remicast, data.gift, null);
 
   $("foot").textContent = data.handle ? `@${data.handle}` : "";
   const p = data.pokes, st = data.settings;
@@ -1706,7 +1722,7 @@ function friendRow(line) {  // for Add Friends: a friend request the bot sent, t
   return el("div", {className: "friend"}, el("time", {textContent: when(line.ts), title: line.at}), personPic(line.who, "friend"),
     el("span", {}, ...words), el("span"));
 }
-const NOTE_WORDS = {poke: " poked you", friend_request: " sent you a friend request", friend_accept: " accepted your friend request"};
+const NOTE_WORDS = {poke: " poked you", snowball: " snowballed you", snowballed: " snowballed you", friend_request: " sent you a friend request", friend_accept: " accepted your friend request"};
 
 /* Notifications: what crafting did (assembled and smashed items), hammers that shattered, and recipe news (one that
    worked for the first time, so it's verified; one the game said doesn't exist, so it's removed), newest first, each
@@ -2008,8 +2024,8 @@ function toggleNotes(open = !$("notes").classList.contains("open")) {
 }
 $("notif").addEventListener("click", e => { if (!e.target.closest("#notes")) { e.stopPropagation(); toggleNotes(); } });
 $("notif").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleNotes(); } });
-function noteRow(n) {  // someone poked you, sent you a friend request or accepted yours
-  const kind = n.type === "poke" ? "poke" : "friend", name = aka(n.name, n.handle);
+function noteRow(n) {  // someone poked/snowballed you, sent you a friend request or accepted yours
+  const kind = (n.type === "poke" || n.type === "snowball" || n.type === "snowballed") ? "poke" : "friend", name = aka(n.name, n.handle);
   const more = n.type !== "friend_request" ? "" : (n.mutual ? ` · ${n.mutual} mutual` : "") + (n.state === "pending" ? " · waiting for you" : "");
   return el("div", {className: kind}, el("time", {textContent: when(n.at), title: new Date(n.at * 1000).toLocaleString()}), personPic(n.handle, kind),
     el("span", {}, whoLink(n.handle), name, NOTE_WORDS[n.type] || "", times(n.count), more), el("span"));
@@ -2027,7 +2043,7 @@ function renderLog() {
     else if (filter === "all" || line.kind === filter) rows.push([line.ts, () => logRow(line, icons)]);
   }
   if (filter === "views" || filter === "all") for (const v of views) rows.push([v.at, () => viewRow(v)]);
-  for (const n of notes) if (filter === "all" || filter === (n.type === "poke" ? "poke" : "friend")) rows.push([n.at, () => noteRow(n)]);
+  for (const n of notes) if (filter === "all" || filter === ((n.type === "poke" || n.type === "snowball" || n.type === "snowballed") ? "poke" : "friend")) rows.push([n.at, () => noteRow(n)]);
   rows.sort((a, b) => a[0] - b[0]);  // oldest first: the newest is at the bottom, like a chat
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40 || shownFilter !== filter;  // following the newest, unless you've scrolled up to read
@@ -3234,17 +3250,50 @@ function rpic(src, small) {  // their RemiliaNET picture, or a plain mark if the
   img.onerror = () => img.replaceWith(glyph("friend"));
   return img;
 }
+function updateRemiliaBadges(remicast, gift, ws) {
+  if (remicast !== undefined) {
+    const rb = $("remicastBadge");
+    if (remicast && remicast.active) {
+      rb.hidden = false;
+      rb.textContent = remicast.channel ? `LIVE · ${remicast.channel}` : "LIVE · RemiCast";
+      rb.title = remicast.channel ? `RemiCast is live (${remicast.channel}) — open on RemiliaNET` : "RemiCast is live on RemiliaNET";
+    } else {
+      rb.hidden = true;
+    }
+  }
+  if (gift !== undefined) {
+    const gb = $("giftBadge");
+    if (gift && gift.present) {
+      gb.hidden = false;
+      gb.href = gift.url || "https://www.remilia.net/home";
+      gb.classList.toggle("muted", !gift.ready);
+      gb.textContent = gift.ready ? "🎁 Open Gift!" : "🎁 Gift (Not yet!)";
+      gb.title = gift.description ? `${gift.label}: ${gift.description}` : gift.label || "Holiday Gift on RemiliaNET";
+    } else {
+      gb.hidden = true;
+    }
+  }
+  if (ws !== null && ws !== undefined) {
+    const wc = $("chatWsChip");
+    wc.hidden = !(ws && rtab === "chat");
+    wc.title = "Real-time WebSocket chat active via RemiDex Companion";
+  }
+}
 function chatRow(m) {
   const name = m.handle ? el("a", {className: "cname", href: `https://www.remilia.net/~${m.handle}`, target: "_blank", rel: "noopener", title: `~${m.handle}`, textContent: m.name})
     : el("span", {className: "cname", textContent: m.name});
   if (m.color !== null) name.style.setProperty("--hue", m.color);
+  const rose = m.roses ? el("span", {className: "rose", title: `${m.roses.replace("-", "–")} roses received on RemiliaNET`, textContent: `🌹 ${m.roses.replace("-", "–")}`}) : "";
   const bar = el("div", {className: "rbar"}, ...REACTIONS.map(emoji => Object.assign(el("button", {type: "button", textContent: emoji, title: `React with ${emoji}`}),
     {onclick: () => react(m, emoji)})), Object.assign(el("button", {type: "button", textContent: "↩", title: "Reply"}),
     {onclick: () => { replyTo = {id: m.id, name: m.name, text: m.text}; drawExtra(); $("ctext").focus(); }}));
   const reactions = withMine(m);
+  const bodyNode = m.hash_banned
+    ? el("span", {className: "ctext chash", textContent: "Message removed (hash banned)"})
+    : el("span", {className: "ctext"}, ...withMentions(m.text));
   return el("div", {}, bar, el("time", {textContent: when(m.at), title: new Date(m.at * 1000).toLocaleString()}), rpic(m.pic),
     el("div", {}, m.reply ? el("div", {className: "reply", textContent: `↱ ${m.reply.name}: ${m.reply.text || "(a picture)"}`}) : "",
-      name, el("span", {className: "ctext"}, ...withMentions(m.text)),
+      name, rose, bodyNode,
       ...m.images.map(i => el("img", {className: "cimg", src: i.src, alt: "", loading: "lazy", onload: stickDown, ...(i.w > 0 && i.h > 0 ? fitPicture(i.w, i.h) : {})})),
       m.video ? clip(m.video) : "",
       reactions.length ? el("div", {className: "rpills"}, ...reactions.map(r => Object.assign(el("button", {type: "button", className: "rpill" + (r.mine ? " mine" : ""),
@@ -3319,16 +3368,33 @@ function placeRows(box, rows) {  // [[key, sig, make]]: a row that hasn't change
 }
 function siteRow(e) {
   const [a, b] = e.people, who = p => [rpic(p.pic, true), whoLink(p.handle)];
+  const label = e.type.replace(/([A-Z])/g, " $1").toLowerCase().replace(/_/g, " ");
   const what = e.type === "poke" && b ? [...who(a), " poked ", ...who(b)]
+    : (e.type === "snowball" || e.type === "snowballed") && b ? [...who(a), " snowballed ", ...who(b)]
+    : (e.type === "snowball" || e.type === "snowballed") ? [...who(a), " threw a snowball"]
     : (e.type === "friendship" || e.type === "friend") && b ? [...who(a), " and ", ...who(b), " became friends"]
     : e.type === "ballDateFormed" && b ? [...who(a), " and ", ...who(b), " formed a ball date"]
     : e.type === "ballDateFormed" ? [...who(a), " formed a ball date"]
     : e.type === "join" ? [...who(a), " joined RemiliaNET"]
-    : [...who(a), " ", e.type.replace(/([A-Z])/g, " $1").toLowerCase().replace(/_/g, " ")];
+    : b ? [...who(a), " ", label, " ", ...who(b)]
+    : [...who(a), " ", label];
   return el("div", {className: "act"}, el("time", {textContent: when(e.at), title: new Date(e.at * 1000).toLocaleString()}), el("span", {}, ...what));
 }
 function renderRemilia(d) {
   const box = $("rfeed"), sig = JSON.stringify([rtab, d]);
+  updateRemiliaBadges(d.remicast, undefined, Boolean(d.ws));
+  const typ = $("ctyping");
+  if (rtab === "chat" && (d.typing || []).length) {
+    const names = d.typing.map(h => h.startsWith("~") ? h : `~${h}`);
+    typ.hidden = false;
+    typ.textContent = names.length === 1 ? `${names[0]} is typing…` : `${names.join(", ")} are typing…`;
+  } else {
+    typ.hidden = true;
+    typ.textContent = "";
+  }
+  if (rtab === "chat" && d.muted_until && !$("cnote").textContent) {
+    chatNote(`Chat muted until ${new Date(d.muted_until).toLocaleString()}`);
+  }
   if (sig === rSig) return;
   rSig = sig;
   $("composer").hidden = rtab !== "chat";
@@ -3556,7 +3622,7 @@ function listen() {
   if (activeStream && activeStream.readyState !== EventSource.CLOSED) return;
   if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
   const stream = activeStream = new EventSource("/api/stream");
-  stream.onmessage = () => { live = true; refreshSoon(); };
+  stream.onmessage = () => { live = true; refreshSoon(); if (document.visibilityState === "visible" && (rtab === "chat" || rtab === "activity")) loadRemilia(); };
   stream.onopen = () => {
     live = true;
     streamBackoffMs = 3000;

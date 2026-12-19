@@ -1,7 +1,7 @@
 const ALARM_NAME = "remidex_companion_keepalive";
 let cfg = null;  // {origin, handle, token}
 let cfgTouched = false;
-let state = {connected: false, cf_blocked: false, remilia_handle: null, tab_open: false, last_error: null};
+let state = {connected: false, cf_blocked: false, remilia_handle: null, tab_open: false, gift: null, last_error: null};
 let streamAbort = null;
 let connecting = false;
 let retryTimer = null;
@@ -221,6 +221,7 @@ async function sendHello() {
     tab_open: state.tab_open,
     cf_blocked: state.cf_blocked,
     remilia_handle: state.remilia_handle,
+    ...(state.gift ? {gift: state.gift} : {}),
   });
 }
 
@@ -461,6 +462,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       state.tab_open = true;
       state.cf_blocked = Boolean(msg.cf_blocked);
       if (msg.remilia_handle !== undefined) state.remilia_handle = msg.remilia_handle || null;
+      if (msg.gift !== undefined) state.gift = msg.gift || null;
       saveState();
       updateBadge();
       sendHello();
@@ -469,6 +471,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "REMILIA_FEED" && Array.isArray(msg.events)) {
     ready().then(() => postCompanion("/api/companion/feed", {events: msg.events}));
+    return;
+  }
+  if (msg.type === "REMILIA_CHAT_WS" && Array.isArray(msg.events)) {
+    ready().then(() => postCompanion("/api/companion/chat", {events: msg.events}));
+    return;
+  }
+  if (msg.type === "REMILIA_STREAMING" && msg.streaming && typeof msg.streaming === "object") {
+    ready().then(() => postCompanion("/api/companion/streaming", {streaming: msg.streaming}));
     return;
   }
 });

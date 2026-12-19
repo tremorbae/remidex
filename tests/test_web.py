@@ -1150,6 +1150,44 @@ try:
     ok(cf_on is True and cf_still_on is True and cf_cleared is True,
        f"pfp.remilia.net replies never clear main-site cf_blocked while www.remilia.net 200 clears it ({cf_on}, {cf_still_on}, {cf_cleared})")
 
+    # Companion gift status in /hello + /api/companion/chat + /api/companion/streaming
+    gift_hello = ask_ext("/api/companion/hello", tok3, {
+        "tab_open": True,
+        "cf_blocked": False,
+        "remilia_handle": "pw_user",
+        "gift": {"present": True, "ready": False, "label": "Christmas Gift", "description": "Not yet!", "url": "https://www.remilia.net/home"},
+    })
+    saved_gift = pb.read_json(pw_home / "dashboard" / "gifts.json")
+    ok(gift_hello[0] == 200 and saved_gift.get("source") == "companion" and saved_gift.get("gift", {}).get("present") is True
+       and saved_gift.get("gift", {}).get("ready") is False and saved_gift.get("gift", {}).get("label") == "Christmas Gift",
+       f"/api/companion/hello persists holiday gift metadata ({gift_hello[0]}, {saved_gift})")
+
+    cookie_chat_st = ask("/api/companion/chat", {"events": []}, cookie=pw_cookie)[0]
+    chat_res = ask_ext("/api/companion/chat", tok3, {"events": [
+        {"type": "subscribed", "payload": {"chat_id": 1, "global": {
+            "messages": {"101": {"id": 101, "chat_id": 1, "author_id": 7, "body": "gm web", "created_at": 1700000001000, "images": [], "reactions": []}},
+            "users": {"7": {"id": 7, "handle": "alice", "display_name": "Alice"}},
+            "roses_tiers": {"7": "silver"},
+        }}},
+        {"type": "typing", "payload": {"chat_id": 1, "user_id": 7, "is_typing": True}},
+        {"type": "deliver", "payload": {"chat_id": 99, "message_id": 999, "global": {"messages": {"999": {"id": 999, "chat_id": 99, "author_id": 8, "body": "dm"}}}}},
+    ]})
+    saved_chat = pb.read_json(pw_home / "dashboard" / "chat.json")
+    ok(cookie_chat_st == 401 and chat_res[0] == 200 and json.loads(chat_res[2]).get("count") == 2
+       and 101 in (saved_chat.get("chat") or {}).get("message_ids", [])
+       and 999 not in (saved_chat.get("chat") or {}).get("message_ids", [])
+       and (saved_chat.get("chat") or {}).get("global", {}).get("roses_tiers", {}).get("7") == "silver",
+       f"/api/companion/chat requires Bearer, filters non-global chat_ids, and merges WS events ({cookie_chat_st}, {chat_res[0]}, {saved_chat.get('chat', {}).get('message_ids')})")
+
+    cookie_stream_post = ask("/api/companion/streaming", {"is_active": True}, cookie=pw_cookie)[0]
+    bad_stream_st = ask_ext("/api/companion/streaming", tok3, ["bad"])[0]
+    good_stream = ask_ext("/api/companion/streaming", tok3, {"is_active": True, "channel_name": "remicast", "embed_url": "https://www.remilia.net/stream/remicast"})
+    saved_stream = pb.read_json(social.REMICAST_FILE)
+    ok(cookie_stream_post == 401 and bad_stream_st == 400 and good_stream[0] == 200
+       and saved_stream.get("active") is True and saved_stream.get("channel") == "remicast"
+       and saved_stream.get("url") == "https://www.remilia.net/stream/remicast",
+       f"/api/companion/streaming requires Bearer, rejects bad payloads, and stores RemiCast status ({cookie_stream_post}, {bad_stream_st}, {good_stream[0]}, {saved_stream})")
+
     # Security regressions on invite claiming & password setup
     web.add_invite("codeless_pw")
     web.add_invite("slot_hijack")

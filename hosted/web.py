@@ -51,7 +51,7 @@ os.environ.pop("REMIDEX_HOME", None)  # (the website's own folder is DATA/site: 
 sys.path.insert(0, str(ROOT))
 import dashboard  # noqa: E402  (the website's logo and fonts, made as each dashboard makes them)
 import store  # noqa: E402
-from remidex import loop, recipes, relay, social  # noqa: E402
+from remidex import chat as chat_mod, loop, recipes, relay, social  # noqa: E402
 from remidex.core import editing, log, read_json, write_json  # noqa: E402
 from remidex.places import SHARED_DIR, USERS_DIR, homes  # noqa: E402
 from remidex.settings import BEETLE_SETTINGS, SOCIAL_SETTINGS  # noqa: E402
@@ -1560,6 +1560,7 @@ class RelayHub:
                 pass
 
     def hello(self, handle, info):
+        gift = _sanitize_gift(info.get("gift")) if isinstance(info, dict) else None
         with self.lock:
             st = self.status_by_handle.setdefault(handle, {})
             st["seen_at"] = time.time()
@@ -1569,6 +1570,9 @@ class RelayHub:
                 st["cf_blocked"] = info["cf_blocked"]
             if isinstance(info.get("remilia_handle"), str):
                 st["remilia_handle"] = info["remilia_handle"].strip().lstrip("~").lower() or None
+            if gift is not None:
+                st["gift"] = gift
+        return gift
 
     def is_connected(self, handle):
         with self.lock:
@@ -1770,6 +1774,37 @@ def _feed_event_ok(event):
     if not isinstance(kind, str) or not kind.strip() or len(kind) > 64:
         return False
     return all(HANDLE.fullmatch(handle) for handle in social.feed_handles(event))
+
+
+def _sanitize_gift(raw):
+    """Validates a companion holiday-gift status report from www.remilia.net navbar."""
+    if not isinstance(raw, dict):
+        return None
+    present = bool(raw.get("present"))
+    ready = bool(raw.get("ready")) if present else False
+    label = str(raw.get("label") or ("Holiday Gift" if present else ""))[:80].strip()
+    desc = str(raw.get("description") or "")[:160].strip()
+    url_raw = raw.get("url")
+    url = url_raw.strip()[:200] if isinstance(url_raw, str) and url_raw.strip().startswith("https://www.remilia.net/") else "https://www.remilia.net/home"
+    return {"present": present, "ready": ready, "label": label, "description": desc, "url": url}
+
+
+def _chat_ws_events_ok(events):
+    """Filters and bounds companion Global Chat WebSocket frames."""
+    if not isinstance(events, list):
+        return []
+    allowed = {"subscribed", "deliver", "message_edit", "message_delete", "moderation", "reaction", "chat_update", "typing"}
+    cleaned = []
+    for ev in events[:50]:
+        if not isinstance(ev, dict) or ev.get("type") not in allowed:
+            continue
+        p = ev.get("payload")
+        if p is not None and not isinstance(p, dict):
+            continue
+        if isinstance(p, dict) and p.get("chat_id") not in (None, chat_mod.GLOBAL_CHAT):
+            continue
+        cleaned.append(ev)
+    return cleaned
 
 
 _feed_deque = collections.deque(maxlen=social.FEED_SHOWN)
@@ -2339,7 +2374,7 @@ class Handler(BaseHTTPRequestHandler):
             _save_password_hash(home.name, _hash_password(pw))
             threading.Thread(target=sync_user_to_db, args=(home,), daemon=True).start()
             return self.answer_json({"ok": True})
-        if path in ("/api/companion/stream", "/api/companion/reply", "/api/companion/hello", "/api/companion/feed") and not by_bearer:
+        if path in ("/api/companion/stream", "/api/companion/reply", "/api/companion/hello", "/api/companion/feed", "/api/companion/chat", "/api/companion/streaming") and not by_bearer:
             return self.answer(401, b"Companion Bearer token required")
         if path == "/api/companion/stream" and self.command == "GET":
             sid = None
@@ -2388,13 +2423,27 @@ class Handler(BaseHTTPRequestHandler):
             ok = relay_hub.reply(home.name, asked)
             return self.answer_json({"ok": ok})
         if path == "/api/companion/hello":
-            relay_hub.hello(home.name, asked)
+            gift = relay_hub.hello(home.name, asked)
+            if gift is not None:
+                gifts_path = home / "dashboard" / "gifts.json"
+                prev = read_json(gifts_path)
+                if prev.get("gift") != gift or prev.get("source") != "companion" or time.time() - (prev.get("at") or 0) > 3600:
+                    write_json(gifts_path, {"gift": gift, "source": "companion", "at": time.time()})
             return self.answer_json({"ok": True, "status": relay_hub.status(home.name)})
         if path == "/api/companion/feed":
             events = [e for e in (asked.get("events") or []) if _feed_event_ok(e)][:100]
             if events:
                 social.share_feed(events, time.time(), _feed_deque, fanout=False)
             return self.answer_json({"ok": True, "count": len(events)})
+        if path == "/api/companion/chat":
+            events = _chat_ws_events_ok(asked.get("events"))
+            applied = chat_mod.apply_chat_ws(events, path=home / "dashboard" / "chat.json") if events else False
+            return self.answer_json({"ok": True, "applied": applied, "count": len(events)})
+        if path == "/api/companion/streaming":
+            st = social.save_streaming(asked.get("streaming") if isinstance(asked.get("streaming"), dict) else asked)
+            if st is None:
+                return self.answer_json({"error": "bad streaming payload"}, status=400)
+            return self.answer_json({"ok": True, "remicast": st})
         return self.answer(404, b"Not found")
 
     def check_invite(self):
@@ -2730,6 +2779,7 @@ def main():
     refresh_invites()  # load invites from Neon + disk + env var
     if os.environ.get("REMIDEX_DIRECT_FEED") == "1" or not relay_hub.url:
         threading.Thread(target=social.watch_feed, daemon=True).start()
+        threading.Thread(target=social.watch_streaming, daemon=True).start()
     threading.Thread(target=housekeeping, daemon=True).start()
     threading.Thread(target=_invite_refresh_loop, daemon=True).start()  # keep Neon invites fresh
     threading.Thread(target=warm_art_cache, daemon=True).start()  # pre-fetch catalog item icons
