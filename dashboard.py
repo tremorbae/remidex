@@ -1761,6 +1761,8 @@ def status(_companion=None):
         "crafting": bot.read_json(bot.CRAFT_NOW_FILE) or None,  # what crafting is doing this moment (see crafting_now in remidex/craft.py)
         "craft_check_at": state.get("craft_check_at"),  # when the bot next looks at crafting
         "craft_error": state.get("craft_error"),  # last craft failure details, if any
+        "rest_until": state.get("rest_until"),  # when the next bot round can start
+        "rounds_failed": state.get("rounds_failed", 0),  # consecutive failed rounds
     }
 
     saved = bot.read_json(bot.GAME_FILE)

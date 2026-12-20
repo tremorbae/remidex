@@ -2105,6 +2105,10 @@ function craftStatus(g) {
 function miniState(g) {  // the little screen at the top right of the craft screen: [colour, what crafting is doing right now, more, blink]
   if (data.needs_login) return ["bad", "✗ SIGNED OUT", "SIGN BACK IN AND IT CARRIES ON"];
   if (!data.jobs.bot) return ["bad", "✗ BOT STOPPED", "NOTHING CRAFTS UNTIL IT'S BACK"];
+  const comp = data.companion && data.companion.companion_mode ? data.companion : null;
+  if (comp && comp.cf_blocked) return ["bad", "✗ CF CHECK NEEDED", "OPEN WWW.REMILIA.NET IN CHROME"];
+  if (comp && !comp.connected) return ["bad", "✗ EXTENSION OFFLINE", "OPEN CHROME WITH REMIDEX COMPANION"];
+  if (comp && !comp.tab_open) return ["wait", "◐ OPEN REMILIA.NET", "KEEP A WWW.REMILIA.NET TAB OPEN"];
   const c = data.crafting, t = now(), junk = what => c.side ? `${typeof c.side === "string" ? c.side : "Auto Junk Cubes"}: ${what}` : what;  // (a switch's own craft)
   const playing = (data.make && !data.make.done && !data.make.paused) || (data.goal && data.goal.left > 0 && !data.goal.paused);
   if (c?.doing === "crafting" && t - c.at < 30)  // (a pause lands after the craft that's already on its way)
@@ -2117,9 +2121,16 @@ function miniState(g) {  // the little screen at the top right of the craft scre
   if (g.wait === "idle") return ["dim", "○ NOT CRAFTING", "NOTHING PICKED: AUTO MAKE AN ITEM OR DO A QUEST"];
   if (g.next_craft) {
     const what = g.next_craft.split("\n")[0], at = data.craft_check_at || 0, err = data.craft_error;
+    const rest = data.rest_until || 0, failed = data.rounds_failed || 0;
+    if (failed > 0 && rest > t + 1) {
+      return ["bad", `✗ RETRY IN ${span(rest - t)}`, `ROUND ERROR · CHECK ACTIVITY LOG · ${what}`];
+    }
     if (at > t + 1) {
       if (err && err.why && err.at >= at - 960) return ["bad", `✗ RETRY IN ${span(at - t)}`, `${err.why} · ${what}`];
       return ["ok", `▶ CRAFT STARTS IN ${span(at - t)}`, what];
+    }
+    if (rest > t + 1) {
+      return ["ok", `▶ STARTING IN ${span(rest - t)}`, what];
     }
     return ["ok", "▶ STARTING SOON", what];
   }
