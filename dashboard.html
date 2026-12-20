@@ -179,6 +179,7 @@
   .results .hit { display: grid; grid-template-columns: 34px 1fr; gap: 10px; align-items: center; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
   .results .hit.on, .results .hit:hover { background: var(--surface-2); }
   .results .hit .item { width: 34px; aspect-ratio: 1; border-radius: 6px; } .results .hit .item .n { display: none; }
+  .results .hit .face { width: 34px; height: 34px; border-radius: 6px; object-fit: cover; border: 1px solid var(--border-light); background: var(--surface-3); flex: none; }
   .results .nm { font-size: 13px; } .results .nm b { font-weight: 400; color: var(--chinese); } .results .sub { font-size: 11px; color: var(--text-2); }
   .cnt { color: var(--text-2); }
   /* Hei draws "~" up by the cap height; Menlo's sits in the middle of the line, next to the name. */
@@ -866,7 +867,7 @@
 <div class="page">
   <nav class="navbar">
     <div class="logo"><img src="/logo.svg" alt="RemiDex"></div>
-    <div class="search"><input id="q" type="search" placeholder="Search every item…" autocomplete="off" spellcheck="false" aria-label="Search every item"><div class="results" id="results"></div></div>
+    <div class="search"><input id="q" type="search" placeholder="Search items and people…" autocomplete="off" spellcheck="false" aria-label="Search items and people"><div class="results" id="results"></div></div>
     <div class="spacer"></div>
     <div class="nav-item cheese" title="Cheese in your bag"><div class="ico"><img src="/art/cheese" alt=""></div><div><b>Cheese</b><span id="cheese">–</span></div></div>
     <div class="nav-item user xp" id="me" role="button" tabindex="0" title="Your profile" aria-haspopup="true"><div class="ico"><img id="pfp" alt=""></div><div><b id="name">RemiliaNET</b><span id="handle">connecting…</span></div>
@@ -3156,9 +3157,19 @@ function showLevelUp(level) {
 }
 $("toastClose").onclick = () => $("toast").classList.remove("show");
 
-/* Search: every item in the game, by name ("/" jumps here) */
+/* Search: every item in the game, and everyone this server knows about, by name ("/" jumps here) */
 const q = $("q"), results = $("results");
 let hits = [], hitAt = 0;
+let users = [], usersAt = 0;  // people this server knows about: handle, name and their picture
+async function loadUsers() {
+  const now = Date.now() / 1000;
+  if (users.length && now - usersAt < 120) return;
+  try {
+    const r = await fetch("/api/users", {cache: "no-store"});
+    if (r.ok) users = await r.json();
+  } catch {}
+  usersAt = now;
+}
 function findItems(text) {
   const t = text.trim().toLowerCase(), words = t.split(/\s+/);
   if (!t || !data?.game) return [];
@@ -3171,26 +3182,51 @@ function findItems(text) {
   }
   return found.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2].name.localeCompare(b[2].name)).slice(0, 12).map(f => f[2]);
 }
+function findUsers(text) {
+  const t = text.trim().toLowerCase(), words = t.split(/\s+/);
+  if (!t) return [];
+  return users.filter(u => words.every(w => u.handle.includes(w) || u.name.toLowerCase().includes(w))).slice(0, 6);
+}
 function markHit(n) { hitAt = n; [...results.querySelectorAll(".hit")].forEach((c, m) => c.classList.toggle("on", m === n)); }
 const RECENT_MAX = 10;
 const recentSearches = () => store.get("search:recent", []).filter(k => itemsByKey()[k]);
 function remember(key) {  // the item opened from the search goes to the top of the recent list
   store.set("search:recent", [key, ...store.get("search:recent", []).filter(k => k !== key)].slice(0, RECENT_MAX));
 }
-function showHits() {
+function personRow(u, n) {  // one person found in the search
+  const img = el("img", {className: "face", src: u.pic || `/viewer/${u.handle}`, alt: "", loading: "lazy"});
+  img.onerror = () => img.replaceWith(glyph("friend"));
+  const row = el("div", {className: "hit" + (n === hitAt ? " on" : ""), "data-user": u.handle},
+    img, el("div", {}, el("div", {className: "nm"}, u.name, el("span", {className: "cnt", textContent: ` ~${u.handle}`}))));
+  row.onmouseenter = () => markHit(n);
+  return row;
+}
+async function showHits() {
+  await loadUsers();
   const recent = !q.value.trim();
   if (recent && !recentSearches().length) { closeSearch(); return; }
-  hits = recent ? recentSearches().map(k => itemsByKey()[k]) : findItems(q.value); hitAt = Math.min(hitAt, Math.max(0, hits.length - 1));
+  const itemHits = recent ? recentSearches().map(k => itemsByKey()[k]) : findItems(q.value);
+  const userHits = recent ? [] : findUsers(q.value);
+  hits = [...itemHits.map(i => ({type: "item", item: i})), ...userHits.map(u => ({type: "user", user: u}))];
+  hitAt = Math.min(hitAt, Math.max(0, hits.length - 1));
   const head = recent ? [el("div", {className: "rhead"}, "RECENT SEARCHES", Object.assign(el("button", {type: "button", textContent: "clear"}),
     {onclick: e => { e.stopPropagation(); store.set("search:recent", []); closeSearch(); }}))] : [];
-  results.replaceChildren(...head, ...(hits.length ? hits.map((i, n) => {
-    const pic = tile({...i, count: null}); pic.removeAttribute("data-key"); pic.removeAttribute("title");
-    const row = el("div", {className: "hit" + (n === hitAt ? " on" : "")}, pic,
-      el("div", {}, el("div", {className: "nm"}, i.name, el("span", {className: "cnt", textContent: ` (${i.count > 0 ? i.count.toLocaleString() : "none"})`})),
-        el("div", {className: "sub", textContent: `${kindOf(i)}${i.discovered || i.count > 0 ? "" : " · not discovered yet"}`})));
-    row.dataset.key = i.key;
-    row.onmouseenter = () => markHit(n);
-    return row;
+  const parts = [...head];
+  if (!recent) {
+    if (itemHits.length) parts.push(el("div", {className: "rhead"}, "ITEMS"));
+    if (userHits.length) parts.push(el("div", {className: "rhead"}, "PEOPLE"));
+  }
+  results.replaceChildren(...parts, ...(hits.length ? hits.map((h, n) => {
+    if (h.type === "item") {
+      const i = h.item;
+      const pic = tile({...i, count: null}); pic.removeAttribute("data-key"); pic.removeAttribute("title");
+      const row = el("div", {className: "hit" + (n === hitAt ? " on" : ""), "data-key": i.key}, pic,
+        el("div", {}, el("div", {className: "nm"}, i.name, el("span", {className: "cnt", textContent: ` (${i.count > 0 ? i.count.toLocaleString() : "none"})`})),
+          el("div", {className: "sub", textContent: `${kindOf(i)}${i.discovered || i.count > 0 ? "" : " · not discovered yet"}`})));
+      row.onmouseenter = () => markHit(n);
+      return row;
+    }
+    return personRow(h.user, n);
   }) : [el("div", {className: "nothing", textContent: `Nothing called “${q.value.trim()}”.`})]));
   results.classList.add("open");
 }
@@ -3202,7 +3238,12 @@ q.addEventListener("keydown", e => {
     e.preventDefault();
     markHit((hitAt + (e.key === "ArrowDown" ? 1 : hits.length - 1)) % hits.length);
     results.querySelectorAll(".hit")[hitAt]?.scrollIntoView({block: "nearest"});
-  } else if (e.key === "Enter" && hits[hitAt]) { remember(hits[hitAt].key); openItem(hits[hitAt].key); q.value = ""; closeSearch(); q.blur(); }
+  } else if (e.key === "Enter" && hits[hitAt]) {
+    const h = hits[hitAt];
+    if (h.type === "item") { remember(h.item.key); openItem(h.item.key); }
+    else { location.href = `/viewer/${h.user.handle}`; }
+    q.value = ""; closeSearch(); q.blur();
+  }
   else if (e.key === "Escape") { e.stopPropagation(); q.value = ""; closeSearch(); q.blur(); }
 });
 document.addEventListener("keydown", e => {
@@ -3232,8 +3273,16 @@ document.addEventListener("click", e => {
   if (group) { openGroup(group.dataset.group); closeSearch(); return; }
   const ach = e.target.closest("[data-ach]");
   if (ach) { openAchievement(+ach.dataset.ach); return; }
-  const target = e.target.closest("[data-key]");
-  if (target) { if (target.closest("#results")) { remember(target.dataset.key); q.value = ""; } openItem(target.dataset.key); closeSearch(); return; }
+  const target = e.target.closest("[data-key], [data-user]");
+  if (target) {
+    if (target.closest("#results")) {
+      if (target.dataset.user) q.value = "";
+      else { remember(target.dataset.key); q.value = ""; }
+    }
+    if (target.dataset.user) location.href = `/viewer/${target.dataset.user}`;
+    else openItem(target.dataset.key);
+    closeSearch(); return;
+  }
   const quest = e.target.closest("[data-quest]");
   if (quest) { openQuest(quest.dataset.quest); return; }
   if (e.target.closest("#close")) closeItem();

@@ -36,6 +36,7 @@ import poke_browser as bot
 import quests
 import store
 from remidex import browser, relay, says, social
+from remidex.core import homes  # everyone's bot folders (DATA/users/<handle>)
 
 HOST, PORT = "127.0.0.1", int(os.environ.get("REMIDEX_PORT") or 8642)  # (each person's dashboard has a port of its own)
 NAMES = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}  # what the dashboard answers to: this server, as the website asks it
@@ -656,6 +657,37 @@ def mention_search(typed):
         if len(_mentions) > 300:
             _mentions.clear()
         _mentions[typed.lower()] = (time.time(), people)
+    return people
+
+
+_users = {}  # (when, the people found): everyone this dashboard's server knows about, reused for a minute
+
+
+def users_view():
+    """The people this dashboard can find: everyone with a RemiDex folder here, read from their saved state
+    (handle, name and their picture), so the search bar can look people up as well as items."""
+    state = bot.read_json(bot.STATE_FILE)
+    mine = state.get("handle")
+    now = time.time()
+    with _cache_lock:
+        hit = _users.get("all")
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    people = []
+    for home in homes():
+        saved = bot.read_json(home / bot.STATE_FILE.name)
+        handle = saved.get("handle") if isinstance(saved, dict) else None
+        if not isinstance(handle, str) or not handle.strip():
+            continue
+        clean = handle.strip().lstrip("~").lower()
+        if not clean or clean == mine:
+            continue
+        people.append({"handle": clean, "name": clean, "pic": f"/viewer/{clean}"})
+    people.sort(key=lambda p: p["handle"])
+    with _cache_lock:
+        if len(_users) > 50:
+            _users.clear()
+        _users["all"] = (now, people)
     return people
 
 
@@ -2030,6 +2062,8 @@ class Handler(BaseHTTPRequestHandler):
                     kind, cache = "application/json", "no-cache"
         elif self.path == "/api/me" or self.path == "/api/me?fresh=1":
             body, kind = json.dumps(me_live(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
+        elif self.path == "/api/users":
+            body, kind = json.dumps(users_view()).encode(), "application/json"
         elif self.path == "/api/backup":
             body, kind = json.dumps(export_backup(), indent=2).encode(), "application/json"
         elif self.path == "/api/chat":
