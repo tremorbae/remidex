@@ -3157,7 +3157,7 @@ function showLevelUp(level) {
 }
 $("toastClose").onclick = () => $("toast").classList.remove("show");
 
-/* Search: every item in the game, and everyone this server knows about, by name ("/" jumps here) */
+/* Search: every item in the game, and everyone this server knows about — type "~" then a handle to find people ("/" jumps here) */
 const q = $("q"), results = $("results");
 let hits = [], hitAt = 0;
 let users = [], usersAt = 0;  // people this server knows about: handle, name and their picture
@@ -3205,16 +3205,20 @@ async function showHits() {
   await loadUsers();
   const recent = !q.value.trim();
   if (recent && !recentSearches().length) { closeSearch(); return; }
-  const itemHits = recent ? recentSearches().map(k => itemsByKey()[k]) : findItems(q.value);
-  const userHits = recent ? [] : findUsers(q.value);
+  const typed = q.value.trim(), wantUsers = typed.startsWith("~"), term = wantUsers ? typed.slice(1) : typed;
+  let itemHits = [], userHits = [];
+  if (!recent) {
+    if (wantUsers) userHits = findUsers(term);
+    else itemHits = findItems(typed);
+  }
   hits = [...itemHits.map(i => ({type: "item", item: i})), ...userHits.map(u => ({type: "user", user: u}))];
   hitAt = Math.min(hitAt, Math.max(0, hits.length - 1));
   const head = recent ? [el("div", {className: "rhead"}, "RECENT SEARCHES", Object.assign(el("button", {type: "button", textContent: "clear"}),
     {onclick: e => { e.stopPropagation(); store.set("search:recent", []); closeSearch(); }}))] : [];
   const parts = [...head];
   if (!recent) {
-    if (itemHits.length) parts.push(el("div", {className: "rhead"}, "ITEMS"));
-    if (userHits.length) parts.push(el("div", {className: "rhead"}, "PEOPLE"));
+    if (wantUsers && userHits.length) parts.push(el("div", {className: "rhead"}, "PEOPLE"));
+    else if (!wantUsers && itemHits.length) parts.push(el("div", {className: "rhead"}, "ITEMS"));
   }
   results.replaceChildren(...parts, ...(hits.length ? hits.map((h, n) => {
     if (h.type === "item") {
@@ -3227,7 +3231,7 @@ async function showHits() {
       return row;
     }
     return personRow(h.user, n);
-  }) : [el("div", {className: "nothing", textContent: `Nothing called “${q.value.trim()}”.`})]));
+  }) : [el("div", {className: "nothing", textContent: wantUsers ? `No one called “${term}”.` : `Nothing called “${typed}”.`})]));
   results.classList.add("open");
 }
 function closeSearch() { results.classList.remove("open"); }
