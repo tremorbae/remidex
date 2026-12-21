@@ -2308,12 +2308,22 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(overrides.get(grp), dict):
                 overrides[grp] = {}
             overrides[grp][action] = auto
-            if action in ("pokes", "friend_requests") and auto:
+            if action == "pokes" and auto:
                 with bot.editing(bot.STATE_FILE):
                     st = bot.read_json(bot.STATE_FILE)
                     st.pop("rest_until", None)
                     cur_slot = st.get("next_slot_at")
                     st["next_slot_at"] = min(cur_slot, time.time()) if bot.is_number(cur_slot) else time.time()
+                    bot.write_json(bot.STATE_FILE, st)
+            elif action == "friend_requests" and auto:
+                with bot.editing(bot.STATE_FILE):
+                    st = bot.read_json(bot.STATE_FILE)
+                    st.pop("rest_until", None)
+                    st["accept_check_at"] = 0
+                    pokes_on = (overrides.get("social") or {}).get("pokes") is not False
+                    if not pokes_on:
+                        cur_slot = st.get("next_slot_at")
+                        st["next_slot_at"] = min(cur_slot, time.time()) if bot.is_number(cur_slot) else time.time()
                     bot.write_json(bot.STATE_FILE, st)
         elif self.path == "/api/hammers":
             order, limits, timing, off = request.get("order"), request.get("limits"), request.get("timing", True), request.get("off", [])
