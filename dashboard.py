@@ -1370,6 +1370,7 @@ def remilia_achievements():
 def settings_view(settings):
     """The settings the page shows and changes."""
     return {"beetleboy": settings["beetleboy"], **{k: settings[k] for k in ("pokes", "friend_requests", "view_profiles", "junk_cubes", "tin_hammer", "always_on")},
+            "poke_settings": settings["poke_settings"], "friend_settings": settings["friend_settings"],
             "hammer_timing": settings["hammer_timing"], "locked": settings["locked"], "sacrifice": settings["sacrifice"],
             "steps": {k: v for k, v in step_picks_now(settings).items() if k != "task"}}
 
@@ -2185,7 +2186,7 @@ class Handler(BaseHTTPRequestHandler):
         attaching = self.path in ("/api/chat/attach", "/api/gallery/attach")
         ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         allowed_attach = ct in (GALLERY_TYPES if self.path == "/api/gallery/attach" else CHAT_TYPES)
-        if (self.path not in ("/api/switch", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
+        if (self.path not in ("/api/switch", "/api/social-settings", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
                               "/api/claim", "/api/restore", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
                               "/api/gallery/attach", "/api/gallery/queue", "/api/gallery/item", "/api/gallery/control", "/api/gallery/list",
                               "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
@@ -2279,6 +2280,25 @@ class Handler(BaseHTTPRequestHandler):
             self.answer_settings()
             return
         overrides = bot.read_json(bot.OVERRIDES_FILE)
+        if self.path == "/api/social-settings":
+            kind = request.get("kind")
+            if kind == "poke":
+                from remidex.settings import sanitize_poke_settings
+                bot.write_json(bot.OVERRIDES_FILE, {**overrides, "poke_settings": sanitize_poke_settings(request)})
+                self.answer_settings()
+                return
+            if kind == "friend":
+                from remidex.settings import sanitize_friend_settings
+                bot.write_json(bot.OVERRIDES_FILE, {**overrides, "friend_settings": sanitize_friend_settings(request)})
+                with bot.editing(bot.STATE_FILE):
+                    st = bot.read_json(bot.STATE_FILE)
+                    if st.get("accept_check_at"):
+                        st["accept_check_at"] = 0
+                        bot.write_json(bot.STATE_FILE, st)
+                self.answer_settings()
+                return
+            self.send_error(400)
+            return
         if self.path == "/api/switch":
             action, auto = request.get("action"), request.get("auto")
             if not isinstance(action, str) or action not in SWITCHES or not isinstance(auto, bool):

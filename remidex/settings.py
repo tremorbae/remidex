@@ -22,6 +22,41 @@ def is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _clamp_int(value, lo, hi, default):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return max(lo, min(hi, int(round(value))))
+
+
+def sanitize_poke_settings(raw):
+    d = raw if isinstance(raw, dict) else {}
+    gap_min = _clamp_int(d.get("gap_min"), 2, 300, POKE_GAP[0])
+    gap_max = _clamp_int(d.get("gap_max"), gap_min, 300, max(gap_min, POKE_GAP[1]))
+    batch_size = _clamp_int(d.get("batch_size"), 0, 200, 0)
+    rest_min = _clamp_int(d.get("rest_min"), 1, 240, SESSION_REST[0] // 60)
+    rest_max = _clamp_int(d.get("rest_max"), rest_min, 240, max(rest_min, SESSION_REST[1] // 60))
+    max_failures = _clamp_int(d.get("max_failures"), 1, 20, 5)
+    friends_first = d.get("friends_first") is True
+    return {
+        "gap_min": gap_min,
+        "gap_max": gap_max,
+        "batch_size": batch_size,
+        "rest_min": rest_min,
+        "rest_max": rest_max,
+        "max_failures": max_failures,
+        "friends_first": friends_first,
+    }
+
+
+def sanitize_friend_settings(raw):
+    d = raw if isinstance(raw, dict) else {}
+    return {
+        "accept_per_run": _clamp_int(d.get("accept_per_run"), 1, 50, 20),
+        "accept_interval": _clamp_int(d.get("accept_interval"), 1, 120, 5),
+        "friends_refresh": _clamp_int(d.get("friends_refresh"), 10, 360, 60),
+    }
+
+
 def valid_make(make):
     """An Auto make picked on the dashboard: {"keys": what to make, "recipe": which recipe or None, "set_at", "start",
     "paused": whether it's on hold}."""
@@ -57,13 +92,19 @@ def load_settings(path=None):
     limits = picked.get("limits") if isinstance(picked.get("limits"), dict) else {}
     layer3 = overrides.get("layer3", LAYER_3)
     always_on_top = overrides.get("always_on") if isinstance(overrides.get("always_on"), bool) else False
+    poke_cfg = sanitize_poke_settings(overrides.get("poke_settings"))
+    friend_cfg = sanitize_friend_settings(overrides.get("friend_settings"))
+    batch_size = poke_cfg["batch_size"] if poke_cfg["batch_size"] > 0 else (POKES_PER_SESSION if layer3 else 0)
+    rest_window = (poke_cfg["rest_min"] * 60, poke_cfg["rest_max"] * 60) if poke_cfg["batch_size"] > 0 else (SESSION_REST if layer3 else (30, 60))
     return {
-        "friends_first": False,  # everyone due, in random order, rather than friends first
+        "friends_first": poke_cfg["friends_first"],
         "layer3": layer3,
         "always_on": switch("always_on", always_on_top),
-        "gap": POKE_GAP,
-        "batch": POKES_PER_SESSION if layer3 else 0,
-        "rest": SESSION_REST if layer3 else (30, 60),
+        "gap": (poke_cfg["gap_min"], poke_cfg["gap_max"]),
+        "batch": batch_size,
+        "rest": rest_window,
+        "poke_settings": poke_cfg,
+        "friend_settings": friend_cfg,
         **{action: switch(action) for action in SOCIAL_SETTINGS},
         "beetleboy": {action: switch(action) for action in BEETLE_SETTINGS},
         "junk_cubes": switch("junk_cubes", False),

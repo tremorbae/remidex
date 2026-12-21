@@ -305,12 +305,15 @@ def _record_friend(state, handle):
         friends.append(handle)
 
 
-def accept_requests(site, state):
-    """Accepts the friend requests people have sent you (with Auto Add Friend on), up to ACCEPT_PER_RUN at a time,
-    and keeps their profile pictures for the dashboard. Looks every VIEWS_CHECK."""
+def accept_requests(site, state, settings=None):
+    """Accepts the friend requests people have sent you (with Auto Add Friend on), up to accept_per_run at a time,
+    and keeps their profile pictures for the dashboard. Looks every accept_interval minutes (default VIEWS_CHECK)."""
     if time.time() < state.get("accept_check_at", 0):
         return
-    state["accept_check_at"] = time.time() + VIEWS_CHECK
+    fcfg = (settings or {}).get("friend_settings") or {}
+    interval = max(60, int(fcfg.get("accept_interval") or (VIEWS_CHECK // 60)) * 60)
+    per_run = max(1, min(50, int(fcfg.get("accept_per_run") or ACCEPT_PER_RUN)))
+    state["accept_check_at"] = time.time() + interval
     call = getattr(site, "signed_api", site.api)
     status, body = call("GET", "/api/profile/friends/incoming?page=1&limit=50")
     if status == 429:
@@ -320,7 +323,7 @@ def accept_requests(site, state):
     if status != 200 or not isinstance(body, dict):
         return
     global_users = as_dict(as_dict(body.get("global")).get("users"))
-    for entry in (body.get("friends") or [])[:ACCEPT_PER_RUN]:
+    for entry in (body.get("friends") or [])[:per_run]:
         if not isinstance(entry, dict):
             continue
         person = as_dict(entry.get("user")) or as_dict(global_users.get(str(entry.get("userId")))) or entry
@@ -400,7 +403,8 @@ def poke_next(site, state, settings):
 
     friends = [h for h in (state.get("friends") or []) if isinstance(h, str)]
     fetched_at = state.get("friends_fetched_at", 0)
-    if (not friends and not fetched_at) or now - fetched_at >= FRIENDS_REFRESH:
+    friends_refresh = max(600, int(((settings or {}).get("friend_settings") or {}).get("friends_refresh") or (FRIENDS_REFRESH // 60)) * 60)
+    if (not friends and not fetched_at) or now - fetched_at >= friends_refresh:
         try:
             friends = fetch_friends(site, handle)
             state["friends"], state["friends_fetched_at"] = friends, time.time()
@@ -411,7 +415,7 @@ def poke_next(site, state, settings):
                 log(f"~{who} (friend): accepted your friend request.")
         except RuntimeError as e:
             log(f"Friends: {e}; trying again in a few minutes.")
-            state["friends_fetched_at"] = time.time() - FRIENDS_REFRESH + 180
+            state["friends_fetched_at"] = time.time() - friends_refresh + 180
             save_state(state)
             if not friends and not read_json(EVERYONE_FILE).get("known"):
                 return None

@@ -168,17 +168,19 @@ def schedule_next(state, settings, poked_at, last=False):
     """Times the next poke: a few seconds on (see POKE_GAP), or after the round's last poke (last, nobody poked, or
     failed pokes in a row), the shortest rest between rounds on (see SESSION_REST): the next round starts with pokes.
     Returns whether that was the round's last poke."""
-    if state.get("failures_in_a_row", 0) >= STOP_AFTER_FAILURES:
+    max_fail = ((settings or {}).get("poke_settings") or {}).get("max_failures") or STOP_AFTER_FAILURES
+    if state.get("failures_in_a_row", 0) >= max_fail:
         log(f"{state['failures_in_a_row']} failed pokes in a row; no more until the next round.")
         last = True
-    if not settings.get("layer3"):
+    has_batch = bool(settings.get("layer3") or (settings.get("batch") or 0) > 0)
+    if not has_batch:
         if poked_at is not None and not last:
             state["next_slot_at"] = poked_at + random.uniform(*settings["gap"])
             save_state(state)
             return False
         now = time.time()
         next_times = [t for t in (state.get("next_poke_at") or {}).values() if isinstance(t, (int, float)) and not isinstance(t, bool) and t > now]
-        if last and state.get("failures_in_a_row", 0) >= STOP_AFTER_FAILURES:
+        if last and state.get("failures_in_a_row", 0) >= max_fail:
             state["next_slot_at"] = now + max(180, (min(next_times) - now) if next_times else 300)
         else:
             earliest = min(next_times) if next_times else now + 60
@@ -211,7 +213,7 @@ def react(site, state, settings):
     beetlecraft(site, state, current_settings())  # (read again: a pause picked during the claims and hunts counts)
     cache_profile_views(site, state)
     if settings["friend_requests"]:
-        accept_requests(site, state)
+        accept_requests(site, state, settings)
     cache_for_dashboard(site)
 
 
@@ -251,7 +253,7 @@ def chrome_session(state, settings):
                 report(state, settings, "Poking")
                 poked += 1
                 poked_at = poke_next(site, state, settings)
-                batch_limit = settings.get("batch") if settings.get("layer3") else 0
+                batch_limit = settings.get("batch") or 0
                 is_last = (poked >= batch_limit) if batch_limit else (poked_at is None)
                 if schedule_next(state, settings, poked_at, last=is_last):
                     poked = 0  # (the round kept going for the dashboard: the next batch starts afresh)
