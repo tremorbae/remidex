@@ -225,4 +225,35 @@ st = dashboard.status()
 ok((st.get("remicast") or {}).get("active") is True and (st.get("gift") or {}).get("ready") is True,
    "dashboard.status() surfaces remicast and gift state")
 
+# Site.signed_in_handle unwraps {"user": {...}} and require_sign_in distinguishes 401 vs HTTP 502 in companion mode
+from remidex import browser as browser_mod, relay as relay_mod  # noqa: E402
+site_wrap = browser_mod.Site(direct=False)
+site_wrap.api = lambda method, path, body=None, _retry_auth=True: (200, {"user": {"handle": "wrapped_u", "id": 77, "display_name": "Wrapped", "color": 0}})
+h_wrap, st_wrap = site_wrap.signed_in_handle(wait=0)
+ok(h_wrap == "wrapped_u" and st_wrap == 200 and site_wrap.look["userId"] == 77 and site_wrap.look["color"] == 0,
+   f"signed_in_handle unwraps nested user object and preserves color=0 ({h_wrap}, {site_wrap.look})")
+
+orig_relay_active, orig_relay_status = relay_mod.active, relay_mod.status
+try:
+    relay_mod.active = lambda: True
+    relay_mod.status = lambda _h: {"connected": True, "cf_blocked": False}
+    site_502 = browser_mod.Site(direct=False)
+    site_502.api = lambda method, path, body=None, _retry_auth=True: (502, {})
+    try:
+        site_502.require_sign_in()
+        err_502 = ""
+    except RuntimeError as exc:
+        err_502 = str(exc)
+    site_401 = browser_mod.Site(direct=False)
+    site_401.api = lambda method, path, body=None, _retry_auth=True: (401, {})
+    try:
+        site_401.require_sign_in()
+        err_401 = ""
+    except RuntimeError as exc:
+        err_401 = str(exc)
+    ok("HTTP 502" in err_502 and "Sign in to www.remilia.net" in err_401,
+       f"require_sign_in only asks to sign in on 401 and reports real HTTP status otherwise ({err_502!r}, {err_401!r})")
+finally:
+    relay_mod.active, relay_mod.status = orig_relay_active, orig_relay_status
+
 ok.done()

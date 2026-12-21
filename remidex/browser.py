@@ -312,11 +312,13 @@ class Site:
         deadline = time.time() + wait
         while True:
             status, body = self.api("GET", "/api/profile/whoami")
-            info = parse_user(body) if status == 200 else None
+            user = body.get("user") if isinstance(body, dict) and isinstance(body.get("user"), dict) else body
+            info = parse_user(user) if status == 200 else None
             if info:
                 handle, name, pic = info
-                self.look = {"userHandle": handle, "userId": body.get("userId") or body.get("id"), "displayName": name,
-                             "theme": body.get("theme"), "color": body.get("color"), "pfpUrl": pic}
+                self.look = {"userHandle": handle, "userId": user.get("userId") or user.get("id") or body.get("userId") or body.get("id"),
+                             "displayName": name, "theme": user.get("theme") or body.get("theme"),
+                             "color": user.get("color") if user.get("color") is not None else body.get("color"), "pfpUrl": pic}
                 return handle, status
             cf_hit = status == 403 and isinstance(body, dict) and bool(body.get("cf_challenge"))
             relay_fail = (not self.direct and relay.active() and status in (0, 403))
@@ -338,7 +340,9 @@ class Site:
                 raise RuntimeError("RemiliaNET needs a Cloudflare check in your Chrome browser — open www.remilia.net and refresh")
             if not st or not st.get("connected") or status == 0:
                 raise RuntimeError("Browser companion offline — open Chrome with the RemiDex extension")
-            raise RuntimeError("Sign in to www.remilia.net in Chrome so RemiDex Companion can act")
+            if status == 401:
+                raise RuntimeError("Sign in to www.remilia.net in Chrome so RemiDex Companion can act")
+            raise RuntimeError(f"couldn't check the sign-in via Companion (HTTP {status})")
         if status == 401 or not self.cookies:
             raise NeedsLogin("the website isn't signed in any more")
         raise RuntimeError(f"couldn't check the sign-in (HTTP {status})")
