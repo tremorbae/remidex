@@ -1,3 +1,6 @@
+importScripts("shared.js");
+const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge: looksCf} = globalThis.RemiDexShared;
+
 const ALARM_NAME = "remidex_companion_keepalive";
 let cfg = null;  // {origin, handle, token}
 let cfgTouched = false;
@@ -46,33 +49,6 @@ function clearReconnect() {
     clearTimeout(retryTimer);
     retryTimer = null;
   }
-}
-
-function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function bytesToB64(bytes) {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
-
-function isBinaryType(ct) {
-  const low = (ct || "").toLowerCase().split(";")[0].trim();
-  return low.startsWith("image/") || low.startsWith("video/") || low.startsWith("audio/") || low.startsWith("font/")
-    || low === "application/octet-stream" || low === "application/zip" || low === "application/pdf" || low === "application/wasm";
-}
-
-function looksCf(status, headers, text) {
-  if ((headers["cf-mitigated"] || "").toLowerCase() === "challenge") return true;
-  if (status !== 403) return false;
-  return text.includes("challenges.cloudflare.com") || text.includes("<title>Just a moment...</title>") || text.includes("Enable JavaScript and cookies to continue");
 }
 
 function updateBadge() {
@@ -354,7 +330,7 @@ async function injectOpenTabs() {
     const remiliaTabs = await chrome.tabs.query({url: "https://www.remilia.net/*"});
     for (const t of remiliaTabs) {
       if (t.id != null && !t.discarded) {
-        chrome.scripting.executeScript({target: {tabId: t.id}, files: ["remilia.js"]}).catch(() => {});
+        chrome.scripting.executeScript({target: {tabId: t.id}, files: ["shared.js", "remilia.js"]}).catch(() => {});
       }
     }
     const bridgeTabs = await chrome.tabs.query({

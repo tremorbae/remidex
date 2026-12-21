@@ -1381,7 +1381,7 @@ try:
 
     # 5. craft.beetlecraft 403 does not disable PURPLE_OFF; social.poke 0/CF 403 does not 6h-ban friend; share_feed deduplicates id
     from remidex import craft as _craft_mod  # noqa: E402
-    _cf_state_file, _cf_game_file = _craft_mod.STATE_FILE, state_mod.GAME_FILE
+    _cf_state_file, _cf_game_file = core.STATE_FILE, state_mod.GAME_FILE
     orig_cf_state = _cf_state_file.read_bytes() if _cf_state_file.exists() else None
     orig_cf_game = _cf_game_file.read_bytes() if _cf_game_file.exists() else None
     orig_craft_gap = _craft_mod.CRAFT_GAP

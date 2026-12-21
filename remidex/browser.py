@@ -31,9 +31,11 @@ from remidex.core import (
     USER_AGENT,
     as_dict,
     log,
+    norm_handle,
     note_health,
     parse_user,
     read_json,
+    resolve_relay_handle,
     write_json,
 )
 from remidex.settings import BEETLE_SETTINGS, SOCIAL_SETTINGS
@@ -196,17 +198,12 @@ class Site:
         return not self.direct and relay.active() and relay.is_remilia_url(target)
 
     def _relay_handle(self):
-        for cand in (
+        return resolve_relay_handle(
             os.environ.get("REMIDEX_HANDLE"),
             read_json(STATE_FILE).get("handle"),
             self.cookies_file.parent.name,
             Path(APP_DIR).name,
-        ):
-            if isinstance(cand, str):
-                clean = cand.strip().lstrip("~").lower()
-                if clean and clean != "site":
-                    return clean
-        return ""
+        )
 
     def api_full(self, method, path, body=None, _retry_auth=True, timeout=30):
         """Sends an HTTP request with saved sign-in cookies (or routes via Browser Relay when active).
@@ -1028,10 +1025,8 @@ def finish_sign_in(cookies, first_time, handle=None):
         first_sign_in_defaults()
     write_json(COOKIES_FILE, {"cookies": cookies})
     state = read_json(STATE_FILE)
-    if isinstance(handle, str):
-        clean = handle.strip().lstrip("~").lower()
-        if clean:
-            state["handle"] = clean
+    if clean := norm_handle(handle):
+        state["handle"] = clean
     state.pop("needs_login", None)
     write_json(STATE_FILE, state)
 

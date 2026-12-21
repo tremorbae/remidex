@@ -1015,7 +1015,7 @@
             <input type="file" id="galFileInput" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/quicktime" multiple style="display:none">
           </div>
           <div class="gal-grid" id="galStageGrid" style="display:none"></div>
-          <div class="gal-form" id="galForm">
+          <div class="gal-form">
             <div class="gal-field">
               <label for="galRating">Rating</label>
               <select class="gal-sel" id="galRating">
@@ -4342,12 +4342,6 @@ async function galFetchTagSuggest(prefix) {
     }
     box.classList.add("open");
   } catch {}
-}
-
-function galWaitSec(targetEpoch) {
-  if (!targetEpoch) return 0;
-  const estNow = (Date.now() / 1000) - (Date.now() / 1000 - galFetchedAt) + (Date.now() / 1000 - galFetchedAt);
-  return Math.max(0, Math.ceil(targetEpoch - Date.now() / 1000));
 }
 
 function galOpenEdit(item) {

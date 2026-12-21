@@ -7,7 +7,6 @@ import os
 import sys
 import tempfile
 import threading
-import types
 import urllib.parse
 import urllib.request
 from pathlib import Path

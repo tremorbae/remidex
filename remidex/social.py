@@ -31,6 +31,7 @@ from remidex.core import (
     homes,
     http_error,
     log,
+    norm_handle,
     parse_user,
     read_json,
     save_state,
@@ -387,8 +388,8 @@ def poke_next(site, state, settings):
     """Pokes one person: the friend whose cooldown ended longest ago, or else someone else who is due
     (or, with friends_first off, anyone due at random).
     Returns when the poke was sent (with pokes on manual: the friend request), or None if nobody was poked."""
-    handle = (site.require_sign_in() or "").strip().lstrip("~").lower()
-    if (state.get("handle") or "").strip().lstrip("~").lower() != handle:
+    handle = norm_handle(site.require_sign_in())
+    if norm_handle(state.get("handle")) != handle:
         # First run, or signed in as someone else: start a fresh schedule.
         state.clear()
         state["handle"] = handle
@@ -526,7 +527,7 @@ def _trim_known(known, crawled, friends, limit=MAX_EVERYONE):
 
 def discover(site, state):
     """Finds more people by reading public friend lists, starting from your friends and anyone the activity feed shows."""
-    me = (state.get("handle") or "").strip().lstrip("~").lower()
+    me = norm_handle(state.get("handle"))
     everyone = read_json(EVERYONE_FILE)
     known = {h.lower() for h in (everyone.get("known") or []) if isinstance(h, str)}
     crawled = {h.lower() for h in (everyone.get("crawled") or []) if isinstance(h, str)}
@@ -580,7 +581,7 @@ def news_files():
             files = {}
             for home in homes():
                 raw = read_json(home / STATE_FILE.name).get("handle")
-                if isinstance(raw, str) and (clean := raw.strip().lstrip("~").lower()):
+                if clean := norm_handle(raw):
                     files[clean] = home / FEED_US_FILE.name
             _PEOPLE.update(at=time.time(), files=files)
         return dict(_PEOPLE["files"])

@@ -28,7 +28,6 @@ import ipaddress
 import json
 import os
 import queue
-import re
 import secrets
 import shutil
 import signal
@@ -52,7 +51,7 @@ sys.path.insert(0, str(ROOT))
 import dashboard  # noqa: E402  (the website's logo and fonts, made as each dashboard makes them)
 import store  # noqa: E402
 from remidex import chat as chat_mod, loop, recipes, relay, social  # noqa: E402
-from remidex.core import SITE, editing, log, read_json, write_json  # noqa: E402
+from remidex.core import HANDLE_RE, SITE, editing, log, norm_handle, read_json, write_json  # noqa: E402
 from remidex.places import SHARED_DIR, USERS_DIR, homes  # noqa: E402
 from remidex.settings import BEETLE_SETTINGS, SOCIAL_SETTINGS  # noqa: E402
 
@@ -102,14 +101,14 @@ INVITES_FILE = DATA / "invites.json"  # RemiDex's invited handles and codes: {ha
 SCHEDULER_FILE = dashboard.SCHEDULER_FILE  # the scheduler says it's there (each dashboard's green light)
 COOKIE, PENDING = "remidex", "remidex_signin"  # RemiDex's sign-in; a sign-in under way (before it has worked)
 SESSION_FOR = 30 * 86400  # unused this long, a RemiDex sign-in ends
-HANDLE = re.compile(r"^[a-z0-9_]{1,40}$")  # a RemiliaNET handle, as a folder name
+HANDLE = HANDLE_RE  # a RemiliaNET handle, as a folder name
 # Invite-only: the RemiliaNET handles that may use RemiDex (comma-separated; "*" lets anyone in). Anyone else is turned
 # away before typing a password, and isn't let in (nor their bot run) even with an old RemiDex sign-in.
 # Invites come from REMIDEX_INVITES (static env var) and Neon (DATABASE_URL, refreshed periodically).
 DATABASE_URL = os.environ.get("DATABASE_URL")  # Neon connection string
 INVITE_REFRESH = max(1, int(os.environ.get("REMIDEX_INVITE_REFRESH") or 60))  # seconds between Neon re-fetches
 def _parse_handles(raw):
-    return [h.strip().lstrip("~").lower() for h in (raw or "").split(",") if h.strip() and h.strip() != "*"]
+    return [h for part in (raw or "").split(",") if part.strip() and part.strip() != "*" and (h := norm_handle(part))]
 
 
 _explicit_admins = _parse_handles(os.environ.get("REMIDEX_ADMINS"))
@@ -150,7 +149,7 @@ def _reset_db():
 
 def env_invites():
     """Handles from the REMIDEX_INVITES env var (comma-separated, "*" lets anyone in)."""
-    return {h.strip().lstrip("~").lower() for h in (os.environ.get("REMIDEX_INVITES") or "").split(",") if h.strip()}
+    return {h for part in (os.environ.get("REMIDEX_INVITES") or "").split(",") if (h := norm_handle(part))}
 
 
 def db_connect():
@@ -510,7 +509,7 @@ def _verify_password(password, stored):
 
 def _stored_password_hash(handle):
     """Returns a user's stored PBKDF2 hash from INVITE_DETAILS or users/<handle>/auth.json."""
-    name = str(handle or "").strip().lstrip("~").lower()
+    name = norm_handle(str(handle or ""))
     if not HANDLE.fullmatch(name):
         return None
     with _invites_lock:
@@ -524,7 +523,7 @@ def _stored_password_hash(handle):
 def _save_password_hash(handle, pw_hash):
     """Persists pw_hash in invite cache, invites.json, user auth.json, and Neon invites."""
     global _invites_epoch
-    name = str(handle or "").strip().lstrip("~").lower()
+    name = norm_handle(str(handle or ""))
     if not HANDLE.fullmatch(name) or not pw_hash:
         return
     with _invites_lock:
@@ -568,7 +567,7 @@ def load_invites_from_disk():
         if isinstance(data, dict):
             details = {}
             for k, v in data.items():
-                h = str(k).strip().lstrip("~").lower()
+                h = norm_handle(str(k))
                 if not h:
                     continue
                 code, claimed, pw_hash = None, False, None
@@ -615,7 +614,7 @@ def load_invites_from_db():
                 cur.execute("SELECT handle, code, COALESCE(claimed, FALSE), password_hash FROM invites")
                 details = {}
                 for row in cur.fetchall():
-                    h = row[0].strip().lstrip("~").lower()
+                    h = norm_handle(row[0])
                     code = row[1].strip().upper() if row[1] else None
                     pw_hash = row[3] if len(row) > 3 and isinstance(row[3], str) and row[3].startswith("pbkdf2_sha256$") else None
                     details[h] = {"code": code, "claimed": bool(row[2]), "password_hash": pw_hash}
@@ -769,13 +768,13 @@ def refresh_invites():
 def invited(handle):
     """Whether this RemiliaNET handle may use RemiDex (see INVITES)."""
     with _invites_lock:
-        return "*" in INVITES or str(handle or "").strip().lstrip("~").lower() in INVITES
+        return "*" in INVITES or norm_handle(str(handle or "")) in INVITES
 
 
 def generate_invite_code(handle):
     """Generate and store a permanent invite code for this handle."""
     global _invites_epoch
-    name = str(handle or "").strip().lstrip("~").lower()
+    name = norm_handle(str(handle or ""))
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     suffix = "".join(secrets.choice(alphabet) for _ in range(6))
     code = f"REMI-{suffix}"
@@ -816,7 +815,7 @@ def generate_invite_code(handle):
 def add_invite(handle):
     """Add a handle to the invite list (cache + disk + Neon if configured). Returns whether it worked."""
     global _invites_epoch
-    name = str(handle or "").strip().lstrip("~").lower()
+    name = norm_handle(str(handle or ""))
     with _invites_lock:
         _invites_epoch += 1
         _pending_invite_deletes.discard(name)
@@ -853,7 +852,7 @@ def add_invite(handle):
 def remove_invite(handle):
     """Remove a handle and its code from the invite list."""
     global _invites_epoch
-    name = str(handle or "").strip().lstrip("~").lower()
+    name = norm_handle(str(handle or ""))
     with _invites_lock:
         _invites_epoch += 1
         INVITES.discard(name)
@@ -1569,7 +1568,7 @@ class RelayHub:
             if isinstance(info.get("cf_blocked"), bool):
                 st["cf_blocked"] = info["cf_blocked"]
             if isinstance(info.get("remilia_handle"), str):
-                st["remilia_handle"] = info["remilia_handle"].strip().lstrip("~").lower() or None
+                st["remilia_handle"] = norm_handle(info["remilia_handle"]) or None
             if gift is not None:
                 st["gift"] = gift
         return gift
@@ -2018,7 +2017,7 @@ class Handler(BaseHTTPRequestHandler):
                     mine = signins.pop(pending, None) is run  # (two asking at once: only one brings it in)
                 if not mine:
                     return self.answer_json({"signed_in": signed_in(home), "running": True, "step": None, "error": None, "attempt": said.get("attempt"), "hue": 204})
-                actual_handle = str(said["handle"]).strip().lstrip("~").lower()
+                actual_handle = norm_handle(str(said["handle"]))
                 run_code = str(getattr(run, "code", None) or "").strip().upper()
                 with _invites_lock:
                     open_invites = "*" in INVITES
@@ -2130,7 +2129,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._sign_in_password(asked, home)
         created_pending = None
         if run is None:
-            target_handle = str(asked.get("handle") or "").strip().lstrip("~").lower() if isinstance(asked, dict) else ""
+            target_handle = norm_handle(str(asked.get("handle") or "")) if isinstance(asked, dict) else ""
             provided_code = str(asked.get("code") or "").strip().upper() if isinstance(asked, dict) else ""
             authed_home = home is not None and invited(home.name) and (not target_handle or target_handle == home.name)
             if authed_home and not target_handle:
@@ -2174,7 +2173,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _finish_password_login(self, handle, new_pw=None):
         """Creates or wakes home after verifying RemiDex password/invite and issues a session cookie."""
-        name = str(handle or "").strip().lstrip("~").lower()
+        name = norm_handle(str(handle or ""))
         if not HANDLE.fullmatch(name):
             return self.answer_json({"signed_in": False, "error": "Invalid RemiliaNET handle"}, status=400)
         home = USERS_DIR / name
@@ -2300,7 +2299,7 @@ class Handler(BaseHTTPRequestHandler):
             started_from[address] = recent + [time.time()]
 
         password = asked.get("password")
-        target_handle = str(asked.get("handle") or "").strip().lstrip("~").lower()
+        target_handle = norm_handle(str(asked.get("handle") or ""))
         provided_code = str(asked.get("code") or "").strip().upper()
         if not isinstance(password, str) or not (1 <= len(password) <= 256):
             return self.answer_json({"signed_in": False, "error": "Enter your RemiDex password"}, status=400)
@@ -2531,7 +2530,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer_json({"invited": False, "error": "Invalid request"})
 
         code = str(asked.get("code") or "").strip().upper()
-        h = str(asked.get("handle") or "").strip().lstrip("~").lower()
+        h = norm_handle(str(asked.get("handle") or ""))
 
         if "*" in INVITES:
             chosen = h or "guest"
@@ -2586,7 +2585,7 @@ class Handler(BaseHTTPRequestHandler):
             asked = json.loads(self.body() or b"{}")
         except ValueError:
             asked = {}
-        handle = str((asked or {}).get("handle", "")).strip().lstrip("~").lower()
+        handle = norm_handle(str((asked or {}).get("handle", "")))
         if not handle or not HANDLE.fullmatch(handle):
             return self.answer_json({"error": "valid handle required"}, status=400)
         ok = add_invite(handle)
@@ -2601,7 +2600,7 @@ class Handler(BaseHTTPRequestHandler):
             asked = json.loads(self.body() or b"{}")
         except ValueError:
             asked = {}
-        handle = str((asked or {}).get("handle", "")).strip().lstrip("~").lower()
+        handle = norm_handle(str((asked or {}).get("handle", "")))
         if not handle or not HANDLE.fullmatch(handle):
             return self.answer_json({"error": "valid handle required"}, status=400)
         code = generate_invite_code(handle)
@@ -2612,7 +2611,7 @@ class Handler(BaseHTTPRequestHandler):
         blocked = self._require_admin(token, home)
         if blocked:
             return blocked
-        handle = path.split("/api/invites/", 1)[-1].split("?", 1)[0].strip().lstrip("~").lower()
+        handle = norm_handle(path.split("/api/invites/", 1)[-1].split("?", 1)[0])
         if not handle or not HANDLE.fullmatch(handle):
             return self.answer_json({"error": "valid handle required"}, status=400)
         if is_admin(handle):

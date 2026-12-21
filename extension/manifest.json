@@ -32,7 +32,7 @@
   "content_scripts": [
     {
       "matches": ["https://www.remilia.net/*"],
-      "js": ["remilia.js"],
+      "js": ["shared.js", "remilia.js"],
       "run_at": "document_idle"
     },
     {

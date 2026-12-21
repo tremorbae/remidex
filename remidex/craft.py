@@ -14,7 +14,6 @@ from remidex.core import (
     PURPLE,
     SACRIFICE,
     SMASH,
-    STATE_FILE,
     TIN_HAMMER_CRAFT,
     log,
     read_json,

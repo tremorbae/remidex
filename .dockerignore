@@ -2,8 +2,17 @@
 .gitignore
 .dockerignore
 .claude
+.DS_Store
+.env
+reports
+research_notes
 tests
 **/__pycache__
 *.md
+*.db
+*.db-*
+*.log
+*.lock
+*.tmp
 Dockerfile
 .github

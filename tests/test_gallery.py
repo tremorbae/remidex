@@ -6,7 +6,6 @@ import tempfile
 import threading
 import types
 from pathlib import Path
-from urllib.parse import urlparse
 
 import support
 
@@ -14,7 +13,7 @@ pb = support.load()
 ok = support.Checks()
 
 import dashboard  # noqa: E402
-from remidex import browser, gallery, loop  # noqa: E402
+from remidex import browser, loop  # noqa: E402
 
 tmp = Path(tempfile.mkdtemp())
 clock = {"t": 2_000_000.0}

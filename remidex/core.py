@@ -5,9 +5,10 @@ import copy
 import fcntl
 import json
 import os
+import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from remidex.places import APP_DIR, LOG_FILE, SHARED_DIR, homes  # noqa: F401 (other parts import these from here)
 
@@ -71,6 +72,74 @@ def as_dict(value):
     """value if it's a JSON object (a dict), else an empty one: for the parts of the site's answers the bot reads, so an
     answer of an unexpected shape is like an empty one, not a crash."""
     return value if isinstance(value, dict) else {}
+
+
+HANDLE_RE = re.compile(r"^[a-z0-9_]{1,40}\Z")
+MEDIA_FILE_NAME = re.compile(r"^[0-9a-f]{24}\.(jpg|png|gif|webp|mp4|webm|mov)\Z")
+
+
+def norm_handle(value):
+    """Normalized lowercase handle without leading ~ or surrounding whitespace, or ''."""
+    return value.strip().lstrip("~").lower() if isinstance(value, str) else ""
+
+
+def resolve_relay_handle(*candidates):
+    """First non-empty candidate handle (excluding 'site') for routing Browser Relay calls."""
+    for cand in candidates:
+        clean = norm_handle(cand)
+        if clean and clean != "site":
+            return clean
+    return ""
+
+
+def read_bytes_safe(path):
+    """Reads bytes from path, returning None if unreadable or missing."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def write_bytes_atomic(path, data):
+    """Atomic byte write via PID/thread-unique temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def looks_like_html(data):
+    """Whether raw bytes appear to be an HTML document (e.g. error page or challenge)."""
+    return isinstance(data, (bytes, bytearray)) and data.lstrip()[:16].lower().startswith((b"<!doctype", b"<html"))
+
+
+def parse_timestamp(val):
+    """Parses numeric (seconds or ms) or ISO-8601 timestamps (including nanoseconds) into UTC epoch seconds, else 0.0."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return (val / 1000.0) if val > 1e11 else float(val)
+    if isinstance(val, str):
+        try:
+            clean = val.rstrip("Z")
+            if "." in clean:
+                # Truncate/pad fractional seconds to 6 digits so Python 3.9/3.10 fromisoformat handles nanosecond timestamps.
+                head, tail = clean.split(".", 1)
+                tz_idx = next((i for i, ch in enumerate(tail) if ch in "+-"), len(tail))
+                frac, tz_part = tail[:tz_idx], tail[tz_idx:]
+                clean = f"{head}.{(frac + '000000')[:6]}{tz_part}"
+            dt = datetime.fromisoformat(clean)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
 
 
 def user_handle(user):

@@ -1,10 +1,9 @@
 """RemiliaNET's global chat, for the dashboard: reading it while the dashboard is open, and sending what you write there
 (with any pictures or video), the way the site's own chat box does."""
 
-import re
 import time
 
-from remidex.core import APP_DIR, DASH_DIR, as_dict, editing, log, parse_user, read_json, someone_looking, write_json
+from remidex.core import APP_DIR, DASH_DIR, MEDIA_FILE_NAME, as_dict, editing, log, parse_user, read_json, someone_looking, write_json
 
 
 CHAT_FILE = DASH_DIR / "chat.json"  # the newest messages in RemiliaNET's global chat, for the dashboard
@@ -15,7 +14,7 @@ CHAT_KEEP = 80
 TYPING_TTL = 8
 CHAT_OUT_FILE = APP_DIR / "chat_out.json"  # what you wrote on the dashboard, waiting to be sent, and how sending went
 CHAT_FILES = APP_DIR / "chat_files"  # its pictures and videos, until they're sent
-ATTACHMENT_NAME = re.compile(r"^[0-9a-f]{24}\.(jpg|png|gif|webp|mp4|webm|mov)$")  # as the dashboard saves them
+ATTACHMENT_NAME = MEDIA_FILE_NAME  # as the dashboard saves them
 RESULTS_KEPT = 20
 _CHATTED = {"at": 0}
 

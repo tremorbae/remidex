@@ -4,7 +4,7 @@ then a click on its card on the dashboard has the bot do it once, straight away 
 import random
 import time
 
-from remidex.core import APP_DIR, BEETLE_RETRY, DELAY, GAME_FILE, STATE_FILE, editing, http_error, log, read_json, save_state, write_json
+from remidex.core import APP_DIR, BEETLE_RETRY, DELAY, GAME_FILE, editing, http_error, log, read_json, save_state, write_json
 from remidex.state import note_level, refresh_cards, save_game
 
 

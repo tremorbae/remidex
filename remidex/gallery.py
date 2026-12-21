@@ -9,6 +9,7 @@ import uuid
 from remidex.core import (
     GALLERY_FILES,
     GALLERY_QUEUE_FILE,
+    MEDIA_FILE_NAME,
     as_dict,
     editing,
     log,
@@ -26,10 +27,8 @@ GALLERY_TYPES = {
     "video/quicktime": (".mov", 100),
 }
 GALLERY_IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
-GALLERY_FILE_NAME = re.compile(r"^[0-9a-f]{24}\.(jpg|png|gif|webp|mp4|webm|mov)\Z")
+GALLERY_FILE_NAME = MEDIA_FILE_NAME
 GALLERY_QUEUE_MAX = None  # unlimited staged/queued uploads
-GALLERY_FILES_MAX = None
-GALLERY_DISK_CAP = None
 GALLERY_DISK_FREE_MIN = 100 * 1024 * 1024  # leave at least 100 MB free on host disk
 GALLERY_FILE_MAX_RELAY = 10_800_000  # headroom under 11.5 MB / 16 MB JSON relay limit
 GALLERY_GAP = 16.0  # RemiliaDB enforces a 15s limit per post (create_remiliadb_post_15sec)

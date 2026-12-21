@@ -36,7 +36,17 @@ import poke_browser as bot
 import quests
 import store
 from remidex import browser, relay, says, social
-from remidex.core import homes  # everyone's bot folders (DATA/users/<handle>)
+from remidex.core import (  # shared helpers and everyone's bot folders (DATA/users/<handle>)
+    HANDLE_RE,
+    homes,
+    looks_like_html,
+    norm_handle,
+    parse_timestamp,
+    read_bytes_safe,
+    resolve_relay_handle,
+    write_bytes_atomic,
+)
+from remidex.settings import sanitize_friend_settings, sanitize_poke_settings
 
 HOST, PORT = "127.0.0.1", int(os.environ.get("REMIDEX_PORT") or 8642)  # (each person's dashboard has a port of its own)
 NAMES = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}  # what the dashboard answers to: this server, as the website asks it
@@ -70,7 +80,6 @@ SITE_MEDIA = re.compile(r"^/media/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 TROPHY_ICON = re.compile(r"^/trophy/(\d{1,7})$")
 SHELF_TEXTURE = re.compile(r"^/trophy-shelf/([a-z0-9_]{1,40})$")
 TROPHY_PATH = "/api/beetle/trophy/~"  # where the site keeps its public pictures of trophies and shelves
-PIC_SOURCES = ("https://pfp.remilia.net/", bot.SITE + "/imgproxy/", bot.SITE + "/img/pfp/")  # where RemiliaNET's profile pictures come from (public)
 # On every page and answer: nobody can frame the dashboard (to trick a click), and the page can load from and talk to
 # only this dashboard, nothing else.
 SAFE_HEADERS = (
@@ -118,43 +127,13 @@ def level_size_guess(level):
     return 50 * level + 525
 
 
-def _write_bytes_atomic(local, data):
-    local.parent.mkdir(parents=True, exist_ok=True)
-    tmp = local.with_name(f"{local.stem}.{os.getpid()}-{threading.get_ident()}.tmp")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, local)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-
-
-def _read_bytes_safe(local):
-    try:
-        return local.read_bytes()
-    except OSError:
-        return None
-
-
 def _relay_handle():
-    for cand in (
+    return resolve_relay_handle(
         os.environ.get("REMIDEX_HANDLE"),
         bot.read_json(bot.STATE_FILE).get("handle"),
         Path(bot.STATE_FILE).resolve().parent.name,
         Path(bot.APP_DIR).name,
-    ):
-        if isinstance(cand, str):
-            clean = cand.strip().lstrip("~").lower()
-            if clean and clean != "site":
-                return clean
-    return ""
-
-
-def _looks_like_html(data):
-    return isinstance(data, (bytes, bytearray)) and data.lstrip()[:16].lower().startswith((b"<!doctype", b"<html"))
+    )
 
 
 def _fetch_bytes(url, timeout=8, headers=None):
@@ -188,16 +167,16 @@ def fetch_once(url, local):
     if not local.exists():
         try:
             data, _, _ = _fetch_bytes(url, timeout=4)
-            if not data or _looks_like_html(data):
+            if not data or looks_like_html(data):
                 return None
         except (OSError, http.client.HTTPException, ValueError):
             return None
         try:
-            _write_bytes_atomic(local, data)
+            write_bytes_atomic(local, data)
         except OSError:
             pass
         return data
-    return _read_bytes_safe(local)
+    return read_bytes_safe(local)
 
 
 _live, _no_picture, _live_friends, _live_friends_cooldown = {}, {}, {}, {}  # handle -> (when, profile); handle -> when pic missing; handle -> (when, [friends]); handle -> retry_at
@@ -314,7 +293,7 @@ def person_picture(handle):
     """Someone's profile picture: the one the bot saved, else straight from their public profile (and then kept)."""
     local = bot.PEOPLE_PICS / handle
     if local.exists():
-        if data := _read_bytes_safe(local):
+        if data := read_bytes_safe(local):
             return data
     with _cache_lock:
         missed_at = _no_picture.get(handle, 0)
@@ -328,7 +307,7 @@ def person_picture(handle):
     data = remilia_picture(full) if full else None
     if data:
         try:
-            _write_bytes_atomic(local, data)
+            write_bytes_atomic(local, data)
         except OSError:
             pass
     elif not full:
@@ -355,8 +334,7 @@ def texture_name(case):
 
 CHAT_STALE = 60  # seconds: an older read of the chat is shown with when it's from
 # What a chat message can carry, as on RemiliaNET: pictures (4 at most) or one video, each at most this many MB.
-CHAT_TYPES = {"image/jpeg": (".jpg", 10), "image/png": (".png", 10), "image/gif": (".gif", 10), "image/webp": (".webp", 10),
-              "video/mp4": (".mp4", 100), "video/webm": (".webm", 100), "video/quicktime": (".mov", 100)}
+CHAT_TYPES = dict(bot.GALLERY_TYPES)  # shallow copy so tests can override CHAT_TYPES without mutating GALLERY_TYPES
 CHAT_TEXT_MAX = 4000
 CHAT_FILES_MAX = 40  # attachments waiting to be sent, at most
 CHAT_QUEUE_MAX = 10  # messages waiting to be sent, at most
@@ -548,8 +526,8 @@ def gallery_art(name):
     """Serves a staged image or video thumbnail from GALLERY_FILES safely."""
     if not bot.GALLERY_FILE_NAME.match(name):
         return None
-    data = _read_bytes_safe(bot.GALLERY_FILES / name)
-    if not data or _looks_like_html(data):
+    data = read_bytes_safe(bot.GALLERY_FILES / name)
+    if not data or looks_like_html(data):
         return None
     ext = Path(name).suffix.lower()
     kind = image_type(data) or GALLERY_EXT_MIME.get(ext)
@@ -644,10 +622,8 @@ def _local_people_matches(typed, seen, limit=10):
     candidates = {}
 
     def add(handle, name=None, pic=None, is_friend=False):
-        if not isinstance(handle, str):
-            return
-        h = handle.strip().lstrip("~").lower()
-        if not h or h in seen or not re.fullmatch(r"[a-z0-9_]{1,40}", h):
+        h = norm_handle(handle)
+        if not h or h in seen or not HANDLE_RE.fullmatch(h):
             return
         disp = name if isinstance(name, str) and name.strip() else h
         if needle not in h and needle not in disp.lower():
@@ -658,7 +634,7 @@ def _local_people_matches(typed, seen, limit=10):
 
     st = bot.read_json(bot.STATE_FILE)
     friends = [f for f in listed(st.get("friends")) if isinstance(f, str)]
-    friends_set = {f.strip().lstrip("~").lower() for f in friends}
+    friends_set = {norm_handle(f) for f in friends}
     for f in friends:
         add(f, is_friend=True)
 
@@ -669,7 +645,7 @@ def _local_people_matches(typed, seen, limit=10):
             add(h, name, pic, is_friend=(h.lower() in friends_set))
 
     for h in listed(bot.read_json(social.EVERYONE_FILE).get("known")):
-        add(h, is_friend=(str(h).strip().lstrip("~").lower() in friends_set))
+        add(h, is_friend=(norm_handle(h) in friends_set))
 
     ranked = sorted(
         candidates.values(),
@@ -739,9 +715,7 @@ def users_view():
     for home in homes():
         saved = bot.read_json(home / bot.STATE_FILE.name)
         handle = saved.get("handle") if isinstance(saved, dict) else None
-        if not isinstance(handle, str) or not handle.strip():
-            continue
-        clean = handle.strip().lstrip("~").lower()
+        clean = norm_handle(handle)
         if not clean or clean == mine:
             continue
         people.append({"handle": clean, "name": clean, "pic": f"/viewer/{clean}"})
@@ -807,19 +781,7 @@ def remilia_activity():
         if people and isinstance(e.get("type"), str):
             at = e.get("seen_at")
             if not isinstance(at, (int, float)):
-                ts = e.get("timestamp")
-                if isinstance(ts, str):
-                    try:
-                        clean_ts = ts.rstrip("Z")
-                        if "." in clean_ts:
-                            pfx, frac = clean_ts.split(".", 1)
-                            clean_ts = f"{pfx}.{(frac + '000000')[:6]}"
-                        import datetime
-                        at = datetime.datetime.fromisoformat(clean_ts).replace(tzinfo=datetime.timezone.utc).timestamp()
-                    except Exception:
-                        at = 0
-                else:
-                    at = 0
+                at = parse_timestamp(e.get("timestamp"))
             shown.append({"at": at, "type": e["type"], "people": people})
     return {"events": shown, "remicast": remicast_view()}
 
@@ -1015,18 +977,18 @@ def fan_file(path, folder, base=FAN_ART):
     target_name = path.rsplit("/", 1)[1]
     shared = (bot.SHARED_DIR / "fan-art" / folder / target_name) if hasattr(bot, "SHARED_DIR") and bot.SHARED_DIR.exists() else None
     if shared and shared.exists():
-        if data := _read_bytes_safe(shared):
+        if data := read_bytes_safe(shared):
             return data
     shared_flat = (bot.SHARED_DIR / "fan-art" / target_name) if hasattr(bot, "SHARED_DIR") and bot.SHARED_DIR.exists() else None
     if shared_flat and shared_flat.exists():
-        if data := _read_bytes_safe(shared_flat):
+        if data := read_bytes_safe(shared_flat):
             return data
     local = shared if shared else (bot.DASH_DIR / "fan-art" / folder / target_name)
     return fetch_once(base + path, local)
 
 
 def image_type(data):
-    if not data or _looks_like_html(data):
+    if not data or looks_like_html(data):
         return None
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
@@ -1045,27 +1007,27 @@ def card_art(key, part):
     """An item's card: its character art ("char") or the scene behind it ("bg"). The game's own, if the bot has saved
     it, else the fan project's. Returns (bytes, content type) or None."""
     own = bot.DASH_DIR / "cards" / f"{key}.{part}"
-    data = _read_bytes_safe(own) if own.exists() else None
+    data = read_bytes_safe(own) if own.exists() else None
     known = CATALOG.get(key) or {}
     if not data and (path := known.get("card" if part == "char" else "card_bg")):
         data = fan_file(path, "card" if part == "char" else "card-bg")
     if not data and part == "bg" and str(known.get("bg", "")).startswith(WIKI):  # else the scene from the Remilia wiki
         data = fan_file(known["bg"], "card-bg", base="")
-    return (data, image_type(data) or "image/jpeg") if data and not _looks_like_html(data) else None
+    return (data, image_type(data) or "image/jpeg") if data and not looks_like_html(data) else None
 
 
 def item_art(key):
     """An item's picture: the game's own icon if the bot has saved it, else the fan project's (fetched once).
     Returns (bytes, content type) or None."""
     own = bot.DASH_DIR / "icons" / f"{key}.png"
-    if own.exists() and (data := _read_bytes_safe(own)):
+    if own.exists() and (data := read_bytes_safe(own)):
         return data, "image/png"
     shared = (bot.SHARED_DIR / "icons" / f"{key}.png") if hasattr(bot, "SHARED_DIR") and bot.SHARED_DIR.exists() else None
-    if shared and shared.exists() and (data := _read_bytes_safe(shared)):
+    if shared and shared.exists() and (data := read_bytes_safe(shared)):
         return data, "image/png"
     path = (CATALOG.get(key) or {}).get("art") or EXTRA_ART.get(key)
     data = fan_file(path, "") if path else None
-    return (data, image_type(data) or "image/jpeg") if data and not _looks_like_html(data) else None
+    return (data, image_type(data) or "image/jpeg") if data and not looks_like_html(data) else None
 
 
 def all_items(bag, cards):
@@ -2161,7 +2123,7 @@ class Handler(BaseHTTPRequestHandler):
             kind, cache = image_type(body) or "application/octet-stream", "max-age=3600"
         elif (pic := PIC.match(self.path)) and (body := remilia_picture(urllib.parse.unquote(pic[1]))):
             kind, cache = image_type(body), "max-age=86400"
-        elif self.path == "/pfp" and (body := _read_bytes_safe(bot.DASH_DIR / "pfp")):
+        elif self.path == "/pfp" and (body := read_bytes_safe(bot.DASH_DIR / "pfp")):
             kind = image_type(body) or "application/octet-stream"
         if body is None or not kind:
             self.send_error(404)
@@ -2345,12 +2307,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/social-settings":
             kind = request.get("kind")
             if kind == "poke":
-                from remidex.settings import sanitize_poke_settings
                 bot.write_json(bot.OVERRIDES_FILE, {**overrides, "poke_settings": sanitize_poke_settings(request)})
                 self.answer_settings()
                 return
             if kind == "friend":
-                from remidex.settings import sanitize_friend_settings
                 bot.write_json(bot.OVERRIDES_FILE, {**overrides, "friend_settings": sanitize_friend_settings(request)})
                 with bot.editing(bot.STATE_FILE):
                     st = bot.read_json(bot.STATE_FILE)
@@ -2467,6 +2427,29 @@ class Handler(BaseHTTPRequestHandler):
                     bot.write_json(bot.STATE_FILE, st)
         self.answer_settings()
 
+    def _stream_upload(self, dest, name, size, check_head=None):
+        """Streams size bytes from self.rfile into a .part file and atomically renames it into dest/name."""
+        part = dest / f"{name}.part"
+        part.touch()
+        left = size
+        head = bytearray()
+        try:
+            with open(part, "wb") as f:
+                while left and (chunk := self.rfile.read(min(left, 1 << 20))):
+                    if check_head is not None and len(head) < 512:
+                        head.extend(chunk[: 512 - len(head)])
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left or (check_head is not None and not check_head(bytes(head))):
+                part.unlink(missing_ok=True)
+                self.send_error(400)
+                return False
+            part.rename(dest / name)
+            return True
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+
     def chat_attach(self):
         """POST /api/chat/attach, with a picture or video as the body (sent as its type: image/png, video/mp4...): kept for a
         chat message until the bot sends it. Answers {"id"}, for /api/chat/send."""
@@ -2492,22 +2475,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(429)
                 return
             name = secrets.token_hex(12) + ext
-            part = bot.CHAT_FILES / f"{name}.part"
-            part.touch()
-        left = size
-        try:
-            with open(part, "wb") as f:
-                while left and (chunk := self.rfile.read(min(left, 1 << 20))):
-                    f.write(chunk)
-                    left -= len(chunk)
-            if left:
-                part.unlink(missing_ok=True)
-                self.send_error(400)
-                return
-            part.rename(bot.CHAT_FILES / name)
-        except Exception:
-            part.unlink(missing_ok=True)
-            raise
+            (bot.CHAT_FILES / f"{name}.part").touch()
+        if not self._stream_upload(bot.CHAT_FILES, name, size):
+            return
         self.answer_json({"id": name})
 
     def chat_send(self, request):
@@ -2558,29 +2528,17 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             name = secrets.token_hex(12) + ext
-            part = bot.GALLERY_FILES / f"{name}.part"
-            part.touch()
-        left = size
-        head = bytearray()
-        try:
-            with open(part, "wb") as f:
-                while left and (chunk := self.rfile.read(min(left, 1 << 20))):
-                    if len(head) < 512:
-                        head.extend(chunk[: 512 - len(head)])
-                    f.write(chunk)
-                    left -= len(chunk)
-            if left or _looks_like_html(bytes(head)):
-                part.unlink(missing_ok=True)
-                self.send_error(400)
-                return
-            if ct.startswith("image/") and image_type(bytes(head)) not in bot.GALLERY_IMAGE_TYPES:
-                part.unlink(missing_ok=True)
-                self.send_error(400)
-                return
-            part.rename(bot.GALLERY_FILES / name)
-        except Exception:
-            part.unlink(missing_ok=True)
-            raise
+            (bot.GALLERY_FILES / f"{name}.part").touch()
+
+        def _check_gallery_head(head):
+            if looks_like_html(head):
+                return False
+            if ct.startswith("image/") and image_type(head) not in bot.GALLERY_IMAGE_TYPES:
+                return False
+            return True
+
+        if not self._stream_upload(bot.GALLERY_FILES, name, size, check_head=_check_gallery_head):
+            return
         raw_fn = urllib.parse.unquote(self.headers.get("X-Filename") or "").strip()
         filename = Path(raw_fn).name[:180] if raw_fn else name
         self.answer_json({

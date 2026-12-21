@@ -1,13 +1,9 @@
 """What the bot writes down for the dashboard: the game state, the history, pictures and notes."""
 
 import http.client
-import os
 import sqlite3
-import tempfile
-import threading
 import time
 import urllib.request
-from datetime import datetime, timezone
 
 import quests
 import store
@@ -24,8 +20,11 @@ from remidex.core import (
     VIEWS_KEPT,
     as_dict,
     log,
+    looks_like_html,
+    parse_timestamp,
     parse_user,
     read_json,
+    write_bytes_atomic,
     write_json,
 )
 from remidex.recipes import note_outside_crafts
@@ -197,39 +196,6 @@ def keep_history():
         log(f"History: couldn't read the log ({e}).")
 
 
-def _write_bytes_atomic(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.stem}.{os.getpid()}-{threading.get_ident()}.tmp")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-
-
-def _looks_like_html(data):
-    return isinstance(data, (bytes, bytearray)) and data.lstrip()[:16].lower().startswith((b"<!doctype", b"<html"))
-
-
-def _note_ts(val):
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return (val / 1000.0) if val > 1e11 else float(val)
-    if isinstance(val, str):
-        try:
-            s = val.rstrip("Z")
-            dt = datetime.fromisoformat(s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
-        except ValueError:
-            return 0.0
-    return 0.0
-
-
 def cache_for_dashboard(site):
     """Saves what the dashboard shows but can't fetch itself, since it needs your sign-in: your theme and profile
     picture, and the icon and card art of each item you've found. Only fetches what's new or missing."""
@@ -243,8 +209,8 @@ def cache_for_dashboard(site):
     look_to_save = dict(look)
     if pfp_url and (pfp_url != saved_pfp or not (DASH_DIR / "pfp").exists()):
         picture = site.download(pfp_url)
-        if picture and not _looks_like_html(picture):
-            _write_bytes_atomic(DASH_DIR / "pfp", picture)
+        if picture and not looks_like_html(picture):
+            write_bytes_atomic(DASH_DIR / "pfp", picture)
         elif (DASH_DIR / "pfp").exists() and saved_pfp:
             # Keep previous pfpUrl in look.json so the next run retries fetching the updated avatar.
             look_to_save.pop("profile_pic_url", None)
@@ -277,8 +243,8 @@ def cache_for_dashboard(site):
             else:
                 picture, dl_status = site.download(path), None
             fetched += 1
-            if picture and not _looks_like_html(picture):
-                _write_bytes_atomic(local, picture)
+            if picture and not looks_like_html(picture):
+                write_bytes_atomic(local, picture)
                 missing.pop(path, None)
             elif dl_status is None or dl_status in (404, 410):
                 missing[path] = time.time()
@@ -306,8 +272,8 @@ def save_picture(site, handle, url):
             picture = None
     else:
         return False
-    if picture and not _looks_like_html(picture):
-        _write_bytes_atomic(local, picture)
+    if picture and not looks_like_html(picture):
+        write_bytes_atomic(local, picture)
     return True
 
 
@@ -332,7 +298,7 @@ def read_notes(site, kind, saved, first=None):
             handle, name, pfp = info
             raw_count = content.get("count")
             count = raw_count if type(raw_count) is int and raw_count > 0 else 1
-            started, touched = _note_ts(note.get("createdAt")), min(_note_ts(note.get("updatedAt")), time.time())
+            started, touched = parse_timestamp(note.get("createdAt")), min(parse_timestamp(note.get("updatedAt")), time.time())
             old = saved.get(note_id)
             if isinstance(old, dict) and old.get("count") == count and isinstance(old.get("at"), (int, float)):
                 at = old["at"]  # nothing new, even if reading it on the site touched it

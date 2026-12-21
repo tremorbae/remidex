@@ -6,6 +6,8 @@ broken hammers, views of your profile, the cheese streak), which start from when
 what it took (the dashboard remembers that in its own file).
 """
 
+import time
+
 from remidex.core import HAMMERS, fits_match
 
 POLLENS = ["pollen_common", "pollen_uncommon", "pollen_rare", "pollen_super_rare"]
@@ -562,7 +564,6 @@ def _held(t, c):
 def check(items, game, state, viewers_today, done, totals=None):
     """Every quest with its progress. done maps quest id -> when it was first completed; newly completed ones are
     added to it. totals: the history's all-time counts, and "streak". Returns (quests, whether done changed)."""
-    import time
     c = Context(items, game, state, viewers_today, totals)
     out, changed = [], False
     for group, qid, title, how, icon, progress in QUESTS:

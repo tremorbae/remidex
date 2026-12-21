@@ -42,7 +42,7 @@ from remidex.social import (
     view_feed_users,
 )
 from remidex.beetle import CLAIM_FILE, claim_now, claims_waiting, play_beetleboy
-from remidex.chat import CHAT_OUT_FILE, chat_waiting, send_chat, sync_chat
+from remidex.chat import CHAT_FILES, CHAT_OUT_FILE, chat_waiting, send_chat, sync_chat
 from remidex.craft import beetlecraft
 from remidex.gallery import (
     clean_orphaned_gallery_files,
@@ -343,7 +343,6 @@ def round_wanted(home):
 
 def _clean_orphaned_chat_files():
     """Deletes abandoned chat uploads and .part temp files older than 1 hour."""
-    from remidex.chat import CHAT_FILES
     if not CHAT_FILES.is_dir():
         return
     queued = {f["name"] for item in (read_json(CHAT_OUT_FILE).get("queue") or [])
