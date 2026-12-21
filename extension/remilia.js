@@ -227,7 +227,7 @@
       feedRetryTimer = null;
     }
     if (feedStream) {
-      try { feedStream.close(); } catch {}
+      try { feedStream.abort(); } catch {}
       feedStream = null;
     }
     stopStreamingWatch();
@@ -251,28 +251,58 @@
 
   function openFeedStream() {
     if (pageUnloaded || feedStream || document.title.includes("Just a moment")) return;
-    try {
-      const es = feedStream = new EventSource("/api/activityFeed", {withCredentials: true});
-      es.onopen = () => {
-        feedBackoffMs = 2000;
+    const ac = new AbortController();
+    feedStream = ac;
+    const scheduleFeedRetry = () => {
+      if (feedStream === ac) feedStream = null;
+      if (!pageUnloaded && !feedRetryTimer) {
+        const delay = feedBackoffMs;
+        feedBackoffMs = Math.min(feedBackoffMs * 2, 60000);
+        feedRetryTimer = setTimeout(() => {
+          feedRetryTimer = null;
+          openFeedStream();
+        }, delay);
+      }
+    };
+    const headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"};
+    const tok = authTokenFromStorage();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+    fetch("/api/activityFeed", {credentials: "include", headers, signal: ac.signal}).then(async res => {
+      if (!res.ok || !res.body) {
+        scheduleFeedRetry();
+        return;
+      }
+      feedBackoffMs = 2000;
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "", dataLines = [], lastId = "";
+      const dispatch = () => {
+        if (!dataLines.length) return;
+        const data = dataLines.join("\n");
+        dataLines = [];
+        handleFeedMessage({data, lastEventId: lastId});
       };
-      es.onmessage = handleFeedMessage;
-      es.addEventListener("activity", handleFeedMessage);
-      es.addEventListener("feed", handleFeedMessage);
-      es.onerror = () => {
-        if (es.readyState === EventSource.CLOSED && feedStream === es) {
-          feedStream = null;
-          if (!pageUnloaded && !feedRetryTimer) {
-            const delay = feedBackoffMs;
-            feedBackoffMs = Math.min(feedBackoffMs * 2, 60000);
-            feedRetryTimer = setTimeout(() => {
-              feedRetryTimer = null;
-              openFeedStream();
-            }, delay);
+      while (!ac.signal.aborted && !pageUnloaded) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          if (!line) {
+            dispatch();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          } else if (line.startsWith("id:")) {
+            lastId = line.slice(3).trim();
           }
         }
-      };
-    } catch {}
+      }
+      dispatch();
+      if (!ac.signal.aborted) scheduleFeedRetry();
+    }).catch(() => {
+      if (!ac.signal.aborted) scheduleFeedRetry();
+    });
   }
 
   function handleStreamingData(raw) {
