@@ -225,6 +225,12 @@ st = dashboard.status()
 ok((st.get("remicast") or {}).get("active") is True and (st.get("gift") or {}).get("ready") is True,
    "dashboard.status() surfaces remicast and gift state")
 
+# pic_source accepts new /img/pfp/ NFT avatars and rejects traversal/external paths
+ok(dashboard.pic_source("/img/pfp/abc/remilio/3825/64.webp") == "https://www.remilia.net/img/pfp/abc/remilio/3825/64.webp"
+   and dashboard.pic_source("/img/pfp/../admin/secret") is None
+   and dashboard.pic_source("https://evil.example/img/pfp/x.webp") is None,
+   "pic_source allows RemiliaNET /img/pfp/ paths while blocking traversal and external hosts")
+
 # Site.signed_in_handle unwraps {"user": {...}} and require_sign_in distinguishes 401 vs HTTP 502 in companion mode
 from remidex import browser as browser_mod, relay as relay_mod  # noqa: E402
 site_wrap = browser_mod.Site(direct=False)

@@ -70,7 +70,7 @@ SITE_MEDIA = re.compile(r"^/media/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 TROPHY_ICON = re.compile(r"^/trophy/(\d{1,7})$")
 SHELF_TEXTURE = re.compile(r"^/trophy-shelf/([a-z0-9_]{1,40})$")
 TROPHY_PATH = "/api/beetle/trophy/~"  # where the site keeps its public pictures of trophies and shelves
-PIC_SOURCES = ("https://pfp.remilia.net/", bot.SITE + "/imgproxy/")  # where RemiliaNET's profile pictures come from (public)
+PIC_SOURCES = ("https://pfp.remilia.net/", bot.SITE + "/imgproxy/", bot.SITE + "/img/pfp/")  # where RemiliaNET's profile pictures come from (public)
 # On every page and answer: nobody can frame the dashboard (to trick a click), and the page can load from and talk to
 # only this dashboard, nothing else.
 SAFE_HEADERS = (
@@ -275,9 +275,12 @@ def live_profile(handle):
     return _live_profile_checked(handle)[0]
 
 
+PIC_PREFIXES = ("/imgproxy/", "/img/pfp/")
+
+
 def pic_source(url):
-    """The full address of a RemiliaNET profile picture (profiles give some as "/imgproxy/..."), or None if it isn't one of the site's."""
-    full = bot.SITE + url if isinstance(url, str) and url.startswith("/imgproxy/") else url
+    """The full address of a RemiliaNET profile picture (relative "/imgproxy/..." or "/img/pfp/..." paths), or None if it isn't one of the site's."""
+    full = bot.SITE + url if isinstance(url, str) and url.startswith(PIC_PREFIXES) else url
     if not isinstance(full, str) or any(ord(c) < 32 or ord(c) > 126 for c in full):
         return None
     parts = urllib.parse.urlsplit(full)
@@ -286,7 +289,7 @@ def pic_source(url):
         return None
     if parts.netloc == "pfp.remilia.net":
         return full
-    if parts.netloc == site_parts.netloc and posixpath.normpath(parts.path).startswith("/imgproxy/"):
+    if parts.netloc == site_parts.netloc and posixpath.normpath(parts.path).startswith(PIC_PREFIXES):
         return full
     return None
 
