@@ -1358,7 +1358,15 @@ function render(full = true) {
   const p = data.pokes, st = data.settings;
   const given = data.totals;
   $("pokes").textContent = given.pokes.toLocaleString(); $("pokes").title = "Pokes given, all time";
-  const next = p.next_at ? span(p.next_at - now()) : "soon";  // the bot's next turn: it pokes or asks someone then
+  const tNow = now(), compSt = data.companion && data.companion.companion_mode ? data.companion : null;
+  const restUntil = data.rest_until || 0, failedRounds = data.rounds_failed || 0;
+  const next = compSt && compSt.cf_blocked ? "CF check needed"
+    : compSt && !compSt.connected ? "extension offline"
+    : compSt && !compSt.tab_open ? "open www.remilia.net"
+    : failedRounds > 0 && restUntil > tNow + 1 ? `retry in ${span(restUntil - tNow)}`
+    : p.next_at && p.next_at > tNow + 1 ? span(p.next_at - tNow)
+    : restUntil > tNow + 1 ? `in ${span(restUntil - tNow)}`
+    : p.next_at ? "starting" : "soon";  // the bot's next turn: it pokes or asks someone then
   const sub = (id, left, right) => { const n = $(id); n.replaceChildren(el("span", {textContent: left}), el("span", {textContent: right})); n.classList.add("split"); };
   sub("pokesSub", st.pokes ? `Auto on · ${next}` : "Manual on", `Total pokes received ${(given.pokes_received ?? 0).toLocaleString()}`);
   $("requests").textContent = given.requests.toLocaleString(); $("requests").title = "Friend requests sent, all time";
