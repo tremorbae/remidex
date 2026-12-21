@@ -3290,7 +3290,7 @@ async function showHits() {
           merged.push(u);
         }
       }
-      renderHitsPanel(false, true, typed, term, [], merged.slice(0, 8), false);
+      renderHitsPanel(false, true, typed, term, [], merged.slice(0, 10), false);
     } catch {
       if (seq === searchSeq && q.value.trim() === typed) renderHitsPanel(false, true, typed, term, [], localUsers, false);
     }

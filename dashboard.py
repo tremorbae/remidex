@@ -635,30 +635,87 @@ def gallery_lists(fresh=False):
 _mentions = {}  # what was typed -> (when, the people found): RemiliaNET's user search, reused for a minute
 
 
+def _local_people_matches(typed, seen, limit=10):
+    """Finds matching RemiliaNET users from local friends, chat users, and discovered handles."""
+    needle = typed.lower()
+    candidates = {}
+
+    def add(handle, name=None, pic=None, is_friend=False):
+        if not isinstance(handle, str):
+            return
+        h = handle.strip().lstrip("~").lower()
+        if not h or h in seen or not re.fullmatch(r"[a-z0-9_]{1,40}", h):
+            return
+        disp = name if isinstance(name, str) and name.strip() else h
+        if needle not in h and needle not in disp.lower():
+            return
+        prev = candidates.get(h)
+        if prev is None or (not prev[2] and pic) or (is_friend and not prev[3]):
+            candidates[h] = (h, disp, pic or (prev[2] if prev else None), is_friend or (prev[3] if prev else False))
+
+    st = bot.read_json(bot.STATE_FILE)
+    friends = [f for f in listed(st.get("friends")) if isinstance(f, str)]
+    friends_set = {f.strip().lstrip("~").lower() for f in friends}
+    for f in friends:
+        add(f, is_friend=True)
+
+    chat_users = bot.as_dict(bot.as_dict(bot.as_dict(bot.read_json(bot.CHAT_FILE).get("chat")).get("global")).get("users"))
+    for u in chat_users.values():
+        if info := bot.parse_user(u):
+            h, name, pic = info
+            add(h, name, pic, is_friend=(h.lower() in friends_set))
+
+    for h in listed(bot.read_json(social.EVERYONE_FILE).get("known")):
+        add(h, is_friend=(str(h).strip().lstrip("~").lower() in friends_set))
+
+    ranked = sorted(
+        candidates.values(),
+        key=lambda row: (
+            0 if row[0].startswith(needle) else (1 if row[1].lower().startswith(needle) else 2),
+            0 if row[3] else 1,
+            row[0],
+        ),
+    )
+    return [{"handle": h, "name": name, "pic": pic_link(pic)} for h, name, pic, _ in ranked[:limit]]
+
+
 def mention_search(typed):
-    """The people a ~mention could be, as the chat box on RemiliaNET finds them: its own user search (public), 6 at most."""
+    """The people a ~mention or ~search could be: RemiliaNET's live search merged with known friends/chat users."""
+    key = typed.lower()
     with _cache_lock:
-        hit = _mentions.get(typed.lower())
+        hit = _mentions.get(key)
     if hit and time.time() - hit[0] < 60:
         return hit[1]
     query = urllib.parse.urlencode({"q": typed, "limit": 6})
+    live_ok, found = False, []
     try:
         raw = _fetch_json(f"{bot.SITE}/api/profile/search?{query}", timeout=8)
-        found = (raw.get("result") or raw.get("users") or []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        if isinstance(raw, dict):
+            found = raw.get("result") or raw.get("users") or raw.get("profiles") or raw.get("data") or []
+            live_ok = True
+        elif isinstance(raw, list):
+            found = raw
+            live_ok = True
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
-        return []
-    people = []
+        found = []
+    people, seen = [], set()
     for u in listed(found):
         if info := bot.parse_user(u):
             h, name, pic = info
+            hl = h.lower()
+            if hl in seen:
+                continue
+            seen.add(hl)
             people.append({"handle": h, "name": name, "pic": pic_link(pic)})
-            if len(people) >= 6:
+            if len(people) >= 10:
                 break
-    if people or raw is not None:
+    if len(people) < 10:
+        people.extend(_local_people_matches(typed, seen, limit=10 - len(people)))
+    if live_ok:
         with _cache_lock:
             if len(_mentions) > 300:
                 _mentions.clear()
-            _mentions[typed.lower()] = (time.time(), people)
+            _mentions[key] = (time.time(), people)
     return people
 
 
