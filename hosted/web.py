@@ -2452,7 +2452,13 @@ class Handler(BaseHTTPRequestHandler):
                     write_json(gifts_path, {"gift": gift, "source": "companion", "at": time.time()})
             return self.answer_json({"ok": True, "status": relay_hub.status(home.name)})
         if path == "/api/companion/feed":
-            events = [e for e in (asked.get("events") or []) if _feed_event_ok(e)][:100]
+            raw_events = asked.get("events") if isinstance(asked.get("events"), list) else []
+            events = [e for e in raw_events if _feed_event_ok(e)][:100]
+            dropped = [e for e in raw_events if not _feed_event_ok(e)]
+            if dropped and time.time() - getattr(_feed_event_ok, "_last_log", 0) > 60:
+                _feed_event_ok._last_log = time.time()
+                sample = dropped[0] if isinstance(dropped[0], dict) else {}
+                log(f"Companion feed: dropped {len(dropped)}/{len(raw_events)} event(s) (sample type={sample.get('type')!r} keys={sorted(sample.keys())[:10]}).")
             if events:
                 social.share_feed(events, time.time(), _feed_deque, fanout=False)
             return self.answer_json({"ok": True, "count": len(events)})

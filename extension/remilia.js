@@ -235,24 +235,30 @@
     flushFeed();
   }
 
+  function handleFeedMessage(ev) {
+    try {
+      const parsed = JSON.parse(ev.data);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        if (item.id === undefined && ev.lastEventId) item.id = ev.lastEventId;
+        feedBatch.push(item);
+      }
+      if (feedBatch.length >= 25) flushFeed();
+      else if (!feedTimer) feedTimer = setTimeout(flushFeed, 4000);
+    } catch {}
+  }
+
   function openFeedStream() {
     if (pageUnloaded || feedStream || document.title.includes("Just a moment")) return;
     try {
-      const es = feedStream = new EventSource("/api/activityFeed");
+      const es = feedStream = new EventSource("/api/activityFeed", {withCredentials: true});
       es.onopen = () => {
         feedBackoffMs = 2000;
       };
-      es.onmessage = ev => {
-        try {
-          const parsed = JSON.parse(ev.data);
-          const list = Array.isArray(parsed) ? parsed : [parsed];
-          for (const item of list) {
-            if (item && typeof item === "object") feedBatch.push(item);
-          }
-          if (feedBatch.length >= 25) flushFeed();
-          else if (!feedTimer) feedTimer = setTimeout(flushFeed, 4000);
-        } catch {}
-      };
+      es.onmessage = handleFeedMessage;
+      es.addEventListener("activity", handleFeedMessage);
+      es.addEventListener("feed", handleFeedMessage);
       es.onerror = () => {
         if (es.readyState === EventSource.CLOSED && feedStream === es) {
           feedStream = null;
