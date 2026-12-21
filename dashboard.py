@@ -643,7 +643,8 @@ def mention_search(typed):
         return hit[1]
     query = urllib.parse.urlencode({"q": typed, "limit": 6})
     try:
-        found = (_fetch_json(f"{bot.SITE}/api/profile/search?{query}", timeout=8) or {}).get("result")
+        raw = _fetch_json(f"{bot.SITE}/api/profile/search?{query}", timeout=8)
+        found = (raw.get("result") or raw.get("users") or []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return []
     people = []
@@ -653,10 +654,11 @@ def mention_search(typed):
             people.append({"handle": h, "name": name, "pic": pic_link(pic)})
             if len(people) >= 6:
                 break
-    with _cache_lock:
-        if len(_mentions) > 300:
-            _mentions.clear()
-        _mentions[typed.lower()] = (time.time(), people)
+    if people or raw is not None:
+        with _cache_lock:
+            if len(_mentions) > 300:
+                _mentions.clear()
+            _mentions[typed.lower()] = (time.time(), people)
     return people
 
 

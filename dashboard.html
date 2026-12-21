@@ -3238,16 +3238,8 @@ function personRow(u, n) {  // one person found in the search
   row.onmouseenter = () => markHit(n);
   return row;
 }
-async function showHits() {
-  await loadUsers();
-  const recent = !q.value.trim();
-  if (recent && !recentSearches().length) { closeSearch(); return; }
-  const typed = q.value.trim(), wantUsers = typed.startsWith("~"), term = wantUsers ? typed.slice(1) : typed;
-  let itemHits = [], userHits = [];
-  if (!recent) {
-    if (wantUsers) userHits = findUsers(term);
-    else itemHits = findItems(typed);
-  }
+let searchTimer = null, searchSeq = 0;
+function renderHitsPanel(recent, wantUsers, typed, term, itemHits, userHits, searching = false) {
   hits = [...itemHits.map(i => ({type: "item", item: i})), ...userHits.map(u => ({type: "user", user: u}))];
   hitAt = Math.min(hitAt, Math.max(0, hits.length - 1));
   const head = recent ? [el("div", {className: "rhead"}, "RECENT SEARCHES", Object.assign(el("button", {type: "button", textContent: "clear"}),
@@ -3257,6 +3249,7 @@ async function showHits() {
     if (wantUsers && userHits.length) parts.push(el("div", {className: "rhead"}, "PEOPLE"));
     else if (!wantUsers && itemHits.length) parts.push(el("div", {className: "rhead"}, "ITEMS"));
   }
+  const emptyText = searching ? `Searching RemiliaNET for “${term}”…` : (wantUsers ? `No one called “${term}”.` : `Nothing called “${typed}”.`);
   results.replaceChildren(...parts, ...(hits.length ? hits.map((h, n) => {
     if (h.type === "item") {
       const i = h.item;
@@ -3268,8 +3261,40 @@ async function showHits() {
       return row;
     }
     return personRow(h.user, n);
-  }) : [el("div", {className: "nothing", textContent: wantUsers ? `No one called “${term}”.` : `Nothing called “${typed}”.`})]));
+  }) : [el("div", {className: "nothing", textContent: emptyText})]));
   results.classList.add("open");
+}
+async function showHits() {
+  clearTimeout(searchTimer);
+  const seq = ++searchSeq;
+  await loadUsers();
+  if (seq !== searchSeq) return;
+  const recent = !q.value.trim();
+  if (recent && !recentSearches().length) { closeSearch(); return; }
+  const typed = q.value.trim(), wantUsers = typed.startsWith("~"), term = wantUsers ? typed.slice(1).trim() : typed;
+  const itemHits = (!recent && !wantUsers) ? findItems(typed) : [];
+  const localUsers = (!recent && wantUsers && term) ? findUsers(term) : [];
+  const canQueryLive = wantUsers && /^[A-Za-z0-9_]{1,24}$/.test(term);
+  renderHitsPanel(recent, wantUsers, typed, term, itemHits, localUsers, canQueryLive && !localUsers.length);
+  if (!canQueryLive) return;
+  searchTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(`/api/mention?q=${encodeURIComponent(term)}`, {cache: "no-store"});
+      const live = res.ok ? await res.json() : [];
+      if (seq !== searchSeq || q.value.trim() !== typed) return;
+      const seen = new Set(localUsers.map(u => u.handle.toLowerCase()));
+      const merged = [...localUsers];
+      for (const u of (Array.isArray(live) ? live : [])) {
+        if (u?.handle && !seen.has(u.handle.toLowerCase())) {
+          seen.add(u.handle.toLowerCase());
+          merged.push(u);
+        }
+      }
+      renderHitsPanel(false, true, typed, term, [], merged.slice(0, 8), false);
+    } catch {
+      if (seq === searchSeq && q.value.trim() === typed) renderHitsPanel(false, true, typed, term, [], localUsers, false);
+    }
+  }, 150);
 }
 function closeSearch() { results.classList.remove("open"); }
 q.addEventListener("input", () => { hitAt = 0; showHits(); });
