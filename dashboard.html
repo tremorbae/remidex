@@ -177,6 +177,18 @@
     background: var(--surface-1); border: var(--bw) solid var(--border-light); border-radius: var(--radius); box-shadow: 0 14px 26px #0004, 0 4px 0 var(--col-bottom); }
   .results.open { display: block; }
   .results .hit { display: grid; grid-template-columns: 34px 1fr; gap: 10px; align-items: center; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+  .results .hit.person-hit { grid-template-columns: 34px minmax(0, 1fr) auto; }
+  .results .hit .pinfo { min-width: 0; overflow: hidden; }
+  .results .hit .pinfo .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .results .uacts { display: flex; align-items: center; gap: 5px; flex: none; }
+  .results .uact { width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--border-light); background: var(--surface-1); color: var(--chinese);
+    font: 13px/1 Hei; display: grid; place-items: center; padding: 0; cursor: pointer; transition: opacity .15s, border-color .15s, background .15s; }
+  .results .uact:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-3); }
+  .results .uact.off, .results .uact:disabled { opacity: .32; filter: grayscale(1); background: var(--surface-2); color: var(--text-2); cursor: default; }
+  .results .uact.busy { opacity: .6; cursor: wait; }
+  .results .uact-msg { padding: 5px 8px; font-size: 11px; color: var(--text-2); border-top: 1px dashed var(--border-light); }
+  .results .uact-msg.ok { color: #2c8a3a; }
+  .results .uact-msg.bad { color: #c03535; }
   .results .hit.on, .results .hit:hover { background: var(--surface-2); }
   .results .hit .item { width: 34px; aspect-ratio: 1; border-radius: 6px; } .results .hit .item .n { display: none; }
   .results .hit .face { width: 34px; height: 34px; border-radius: 6px; object-fit: cover; border: 1px solid var(--border-light); background: var(--surface-3); flex: none; }
@@ -3230,11 +3242,92 @@ const recentSearches = () => store.get("search:recent", []).filter(k => itemsByK
 function remember(key) {  // the item opened from the search goes to the top of the recent list
   store.set("search:recent", [key, ...store.get("search:recent", []).filter(k => k !== key)].slice(0, RECENT_MAX));
 }
-function personRow(u, n) {  // one person found in the search
+const userActionStatus = new Map();  // latest poke/friend state from clicks, kept ahead of /api/users cache
+function fmtSearchCooldown(readyAt) {
+  const sec = Math.max(1, Math.ceil(readyAt - Date.now() / 1000));
+  if (sec >= 3600) { const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60); return m ? `${h}h ${m}m` : `${h}h`; }
+  if (sec >= 60) return `${Math.ceil(sec / 60)}m`;
+  return `${sec}s`;
+}
+function mergeUserStatus(u) {
+  const cached = userActionStatus.get(String(u.handle || "").toLowerCase());
+  return cached ? {...u, ...cached} : u;
+}
+function setUserIconState(btn, kind, u) {
+  const fs = u.friend_state || "none";
+  if (kind === "poke") {
+    const enabled = !u.is_self && u.can_poke !== false;
+    btn.disabled = !enabled;
+    btn.classList.toggle("off", !enabled);
+    const tip = u.is_self ? "Can't poke yourself"
+      : enabled ? `Poke ~${u.handle}`
+      : u.poke_ready_at > Date.now() / 1000 ? `Can't poke right now (in ${fmtSearchCooldown(u.poke_ready_at)})`
+      : "Can't poke right now";
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  } else {
+    const enabled = !u.is_self && (fs === "none" || fs === "incoming");
+    btn.disabled = !enabled;
+    btn.classList.toggle("off", !enabled);
+    const tip = fs === "self" ? "That's you"
+      : fs === "friends" ? `Already friends with ~${u.handle}`
+      : fs === "pending" ? `Awaiting friend request from ~${u.handle}`
+      : fs === "declined" ? `~${u.handle} declined a previous friend request`
+      : fs === "incoming" ? `Accept friend request from ~${u.handle}`
+      : `Add ~${u.handle} as a friend`;
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  }
+}
+function showSearchMsg(text, tone = "") {
+  let note = results.querySelector(".uact-msg");
+  if (!text) { note?.remove(); return; }
+  if (!note) { note = el("div", {className: "uact-msg"}); results.appendChild(note); }
+  note.className = "uact-msg" + (tone ? " " + tone : "");
+  note.textContent = text;
+}
+async function runUserAction(u, kind, pokeBtn, friendBtn) {
+  const btn = kind === "poke" ? pokeBtn : friendBtn;
+  if (btn.disabled || btn.classList.contains("busy")) return;
+  btn.classList.add("busy");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/user-action", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({handle: u.handle, action: kind}),
+    });
+    const d = await res.json().catch(() => null);
+    if (res.status === 409) { showSearchMsg("Sign in to RemiDex first.", "bad"); return; }
+    if (d && d.status) {
+      userActionStatus.set(u.handle.toLowerCase(), d.status);
+      const local = users.find(x => x.handle.toLowerCase() === u.handle.toLowerCase());
+      if (local) Object.assign(local, d.status);
+      Object.assign(u, d.status);
+    }
+    showSearchMsg(d?.message || (res.ok ? "Done." : "Request failed."), d?.ok ? "ok" : (res.ok && (d?.outcome === "cooldown" || d?.outcome === "friends" || d?.outcome === "pending") ? "" : "bad"));
+  } catch {
+    showSearchMsg("Couldn't reach RemiDex right now.", "bad");
+  } finally {
+    btn.classList.remove("busy");
+    setUserIconState(pokeBtn, "poke", u);
+    setUserIconState(friendBtn, "friend", u);
+  }
+}
+function personRow(rawUser, n) {  // one person found in the search, with poke and friend icons on the right
+  const u = mergeUserStatus(rawUser);
   const img = el("img", {className: "face", src: u.pic || `/viewer/${u.handle}`, alt: "", loading: "lazy"});
   img.onerror = () => img.replaceWith(glyph("friend"));
-  const row = el("div", {className: "hit" + (n === hitAt ? " on" : ""), "data-user": u.handle},
-    img, el("div", {}, el("div", {className: "nm"}, u.name, el("span", {className: "cnt", textContent: ` ~${u.handle}`}))));
+  const pokeBtn = el("button", {type: "button", className: "uact poke", textContent: GLYPH.poke});
+  const friendBtn = el("button", {type: "button", className: "uact friend", textContent: GLYPH.friend});
+  setUserIconState(pokeBtn, "poke", u);
+  setUserIconState(friendBtn, "friend", u);
+  pokeBtn.onclick = e => { e.stopPropagation(); e.preventDefault(); runUserAction(u, "poke", pokeBtn, friendBtn); };
+  friendBtn.onclick = e => { e.stopPropagation(); e.preventDefault(); runUserAction(u, "friend", pokeBtn, friendBtn); };
+  const row = el("div", {className: "hit person-hit" + (n === hitAt ? " on" : ""), "data-user": u.handle},
+    img,
+    el("div", {className: "pinfo"}, el("div", {className: "nm"}, u.name, el("span", {className: "cnt", textContent: ` ~${u.handle}`}))),
+    el("div", {className: "uacts"}, pokeBtn, friendBtn));
   row.onmouseenter = () => markHit(n);
   return row;
 }
@@ -3282,11 +3375,16 @@ async function showHits() {
       const res = await fetch(`/api/mention?q=${encodeURIComponent(term)}`, {cache: "no-store"});
       const live = res.ok ? await res.json() : [];
       if (seq !== searchSeq || q.value.trim() !== typed) return;
-      const seen = new Set(localUsers.map(u => u.handle.toLowerCase()));
+      const byHandle = new Map(localUsers.map(u => [u.handle.toLowerCase(), u]));
       const merged = [...localUsers];
       for (const u of (Array.isArray(live) ? live : [])) {
-        if (u?.handle && !seen.has(u.handle.toLowerCase())) {
-          seen.add(u.handle.toLowerCase());
+        if (!u?.handle) continue;
+        const hl = u.handle.toLowerCase();
+        userActionStatus.delete(hl);
+        if (byHandle.has(hl)) {
+          Object.assign(byHandle.get(hl), u);
+        } else {
+          byHandle.set(hl, u);
           merged.push(u);
         }
       }
@@ -3339,6 +3437,7 @@ document.addEventListener("click", e => {
   if (group) { openGroup(group.dataset.group); closeSearch(); return; }
   const ach = e.target.closest("[data-ach]");
   if (ach) { openAchievement(+ach.dataset.ach); return; }
+  if (e.target.closest(".uact")) return;
   const target = e.target.closest("[data-key], [data-user]");
   if (target) {
     if (target.closest("#results")) {

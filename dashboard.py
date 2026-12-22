@@ -44,6 +44,7 @@ from remidex.core import (  # shared helpers and everyone's bot folders (DATA/us
     parse_timestamp,
     read_bytes_safe,
     resolve_relay_handle,
+    today,
     write_bytes_atomic,
 )
 from remidex.settings import sanitize_friend_settings, sanitize_poke_settings
@@ -613,7 +614,74 @@ def gallery_lists(fresh=False):
     return {"lists": out, "error": None}
 
 
-_mentions = {}  # what was typed -> (when, the people found): RemiliaNET's user search, reused for a minute
+_mentions = {}  # what was typed -> (when, the base people found): RemiliaNET's user search, reused for a minute
+
+
+def _social_index(state=None):
+    """Normalized lookup tables for poke cooldowns and friend state from state.json."""
+    st = state if isinstance(state, dict) else bot.read_json(bot.STATE_FILE)
+    friends = {h for f in listed(st.get("friends")) if (h := norm_handle(f))}
+    requested = {h for k in bot.as_dict(st.get("friend_requested")) if (h := norm_handle(k))}
+    declined = {h for k in bot.as_dict(st.get("friend_declined")) if (h := norm_handle(k))}
+    poke_at = {}
+    for k, v in bot.as_dict(st.get("next_poke_at")).items():
+        if (h := norm_handle(k)) and bot.is_number(v):
+            poke_at[h] = max(poke_at.get(h, 0), float(v))
+    return {"me": norm_handle(st.get("handle")), "friends": friends, "requested": requested, "declined": declined, "poke_at": poke_at}
+
+
+def _viewer_hint(user):
+    """Optional poke/friend status hints if a search payload includes viewerContext."""
+    vc = bot.as_dict(user.get("viewerContext") or user.get("viewer_context")) if isinstance(user, dict) else {}
+    return vc if vc else None
+
+
+def _user_social_status(handle, idx, now=None, viewer=None):
+    """Computes {is_self, can_poke, poke_ready_at, friend_state} for one handle."""
+    now = time.time() if now is None else now
+    hl = norm_handle(handle)
+    is_self = bool(idx["me"] and hl == idx["me"])
+    ready_at = idx["poke_at"].get(hl, 0)
+    can_poke = (not is_self) and ready_at <= now
+    if viewer:
+        if viewer.get("canPoke") is False:
+            can_poke = False
+            rem = viewer.get("pokeCooldownSeconds")
+            if bot.is_number(rem) and rem > 0:
+                ready_at = max(ready_at, now + min(float(rem), social.COOLDOWN))
+    if is_self:
+        friend_state = "self"
+    elif (viewer and viewer.get("areFriends") is True) or hl in idx["friends"]:
+        friend_state = "friends"
+    elif (viewer and viewer.get("pendingRequestTo") is True) or hl in idx["requested"]:
+        friend_state = "pending"
+    elif viewer and viewer.get("pendingRequestFrom") is True:
+        friend_state = "incoming"
+    elif hl in idx["declined"]:
+        friend_state = "declined"
+    else:
+        friend_state = "none"
+    return {
+        "is_self": is_self,
+        "can_poke": can_poke,
+        "poke_ready_at": ready_at if (not can_poke and not is_self and ready_at > now) else 0,
+        "friend_state": friend_state,
+    }
+
+
+def _attach_social_status(people, state=None):
+    """Returns copies of user rows enriched with fresh poke/friend status from state.json."""
+    idx = _social_index(state)
+    now = time.time()
+    out = []
+    for p in people:
+        if not isinstance(p, dict) or not p.get("handle"):
+            continue
+        viewer = p.get("_viewer")
+        row = {k: v for k, v in p.items() if k != "_viewer"}
+        row.update(_user_social_status(row["handle"], idx, now=now, viewer=viewer))
+        out.append(row)
+    return out
 
 
 def _local_people_matches(typed, seen, limit=10):
@@ -659,12 +727,13 @@ def _local_people_matches(typed, seen, limit=10):
 
 
 def mention_search(typed):
-    """The people a ~mention or ~search could be: RemiliaNET's live search merged with known friends/chat users."""
+    """The people a ~mention or ~search could be: RemiliaNET's live search merged with known friends/chat users,
+    enriched with fresh poke/friend status from state.json."""
     key = typed.lower()
     with _cache_lock:
         hit = _mentions.get(key)
     if hit and time.time() - hit[0] < 60:
-        return hit[1]
+        return _attach_social_status(hit[1])
     query = urllib.parse.urlencode({"q": typed, "limit": 6})
     live_ok, found = False, []
     try:
@@ -685,7 +754,10 @@ def mention_search(typed):
             if hl in seen:
                 continue
             seen.add(hl)
-            people.append({"handle": h, "name": name, "pic": pic_link(pic)})
+            row = {"handle": h, "name": name, "pic": pic_link(pic)}
+            if vc := _viewer_hint(u):
+                row["_viewer"] = vc
+            people.append(row)
             if len(people) >= 10:
                 break
     if len(people) < 10:
@@ -695,7 +767,7 @@ def mention_search(typed):
             if len(_mentions) > 300:
                 _mentions.clear()
             _mentions[key] = (time.time(), people)
-    return people
+    return _attach_social_status(people)
 
 
 _users = {}  # (when, the people found): everyone this dashboard's server knows about, reused for a minute
@@ -703,14 +775,14 @@ _users = {}  # (when, the people found): everyone this dashboard's server knows 
 
 def users_view():
     """The people this dashboard can find: everyone with a RemiDex folder here, read from their saved state
-    (handle, name and their picture), so the search bar can look people up as well as items."""
+    (handle, name and their picture), enriched with fresh poke/friend status from state.json."""
     state = bot.read_json(bot.STATE_FILE)
-    mine = state.get("handle")
+    mine = norm_handle(state.get("handle"))
     now = time.time()
     with _cache_lock:
         hit = _users.get("all")
     if hit and now - hit[0] < 60:
-        return hit[1]
+        return _attach_social_status(hit[1], state)
     people = []
     for home in homes():
         saved = bot.read_json(home / bot.STATE_FILE.name)
@@ -724,7 +796,7 @@ def users_view():
         if len(_users) > 50:
             _users.clear()
         _users["all"] = (now, people)
-    return people
+    return _attach_social_status(people, state)
 
 
 _feed_started = False
@@ -2211,7 +2283,7 @@ class Handler(BaseHTTPRequestHandler):
         ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         allowed_attach = ct in (GALLERY_TYPES if self.path == "/api/gallery/attach" else CHAT_TYPES)
         if (self.path not in ("/api/switch", "/api/social-settings", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
-                              "/api/claim", "/api/restore", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
+                              "/api/claim", "/api/restore", "/api/user-action", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
                               "/api/gallery/attach", "/api/gallery/queue", "/api/gallery/item", "/api/gallery/control", "/api/gallery/list",
                               "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
                 or (not allowed_attach if attaching else ct != "application/json") or not origin_ok):
@@ -2273,8 +2345,93 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/claim":
             self.claim(request)
             return
+        if self.path == "/api/user-action":
+            self.user_action(request)
+            return
         with bot.editing(bot.OVERRIDES_FILE):  # one change at a time, the bot's included, so none undoes another
             self.save_change(request)
+
+    def user_action(self, request):
+        """POST /api/user-action {"handle": "alice", "action": "poke" | "friend"}: pokes or sends/accepts a friend
+        request from the user search dropdown, updates state.json, and returns the refreshed status."""
+        target = norm_handle(request.get("handle"))
+        action = request.get("action")
+        if not target or not HANDLE_RE.fullmatch(target) or action not in ("poke", "friend"):
+            self.send_error(400)
+            return
+        st = bot.read_json(bot.STATE_FILE)
+        if st.get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+            self.send_error(409)
+            return
+        idx = _social_index(st)
+        now = time.time()
+        if idx["me"] and target == idx["me"]:
+            self.answer_json({"ok": False, "outcome": "self", "message": "Can't do that to yourself.", "status": _user_social_status(target, idx, now)}, 400)
+            return
+        site = browser.Site()
+        if action == "poke":
+            cur_status = _user_social_status(target, idx, now)
+            if not cur_status["can_poke"]:
+                self.answer_json({"ok": False, "outcome": "cooldown", "message": f"Can't poke ~{target} right now.", "status": cur_status})
+                return
+            poke_map = {}
+            outcome = social.poke(site, target, poke_map)
+            with bot.editing(bot.STATE_FILE):
+                cur = bot.read_json(bot.STATE_FILE)
+                if target in poke_map:
+                    cur.setdefault("next_poke_at", {})[target] = poke_map[target]
+                if outcome == "poked":
+                    today(cur)["pokes"] += 1
+                bot.write_json(bot.STATE_FILE, cur)
+            messages = {
+                "poked": f"Poked ~{target}.",
+                "cooldown": f"Can't poke ~{target} right now (on cooldown).",
+                "failed": f"Couldn't poke ~{target} right now.",
+            }
+            self.answer_json({"ok": outcome == "poked", "outcome": outcome, "message": messages.get(outcome, outcome),
+                              "status": _user_social_status(target, _social_index(cur), time.time())})
+            return
+        cur_status = _user_social_status(target, idx, now)
+        if cur_status["friend_state"] in ("friends", "pending", "declined"):
+            messages = {
+                "friends": f"Already friends with ~{target}.",
+                "pending": f"Awaiting friend request from ~{target}.",
+                "declined": f"~{target} declined a previous friend request.",
+            }
+            self.answer_json({"ok": False, "outcome": cur_status["friend_state"], "message": messages[cur_status["friend_state"]], "status": cur_status})
+            return
+        work_state = {
+            "handle": st.get("handle"),
+            "friends": list(listed(st.get("friends"))),
+            "friend_requested": dict(bot.as_dict(st.get("friend_requested"))),
+            "friend_declined": dict(bot.as_dict(st.get("friend_declined"))),
+        }
+        outcome = social.befriend(site, target, work_state)
+        with bot.editing(bot.STATE_FILE):
+            cur = bot.read_json(bot.STATE_FILE)
+            cur_friends = list(listed(cur.get("friends")))
+            cur_friends_low = {norm_handle(f) for f in cur_friends}
+            for f in work_state.get("friends") or []:
+                if (fh := norm_handle(f)) and fh not in cur_friends_low:
+                    cur_friends.append(f)
+                    cur_friends_low.add(fh)
+            cur["friends"] = cur_friends
+            cur_req = dict(bot.as_dict(cur.get("friend_requested")))
+            cur_dec = dict(bot.as_dict(cur.get("friend_declined")))
+            if target in (work_state.get("friend_requested") or {}):
+                cur_req[target] = work_state["friend_requested"][target]
+            else:
+                for k in [k for k in cur_req if norm_handle(k) == target]:
+                    cur_req.pop(k, None)
+            if target in (work_state.get("friend_declined") or {}):
+                cur_dec[target] = work_state["friend_declined"][target]
+            cur["friend_requested"], cur["friend_declined"] = cur_req, cur_dec
+            if outcome == "friend request sent":
+                today(cur)["friend_requests"] += 1
+            bot.write_json(bot.STATE_FILE, cur)
+        ok = outcome in ("friend request sent", "accepted their friend request")
+        self.answer_json({"ok": ok, "outcome": outcome, "message": f"~{target}: {outcome}.",
+                          "status": _user_social_status(target, _social_index(cur), time.time())})
 
     def claim(self, request):
         """POST /api/claim {"action": "catchBeetle", "claimUBC", "junkFaucet" or "beetleHunt"}: its card, on manual, was
@@ -2894,9 +3051,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502)  # RemiliaNET didn't answer
             # (else the page stopped watching part way: nothing more to send)
 
-    def answer_json(self, value):
+    def answer_json(self, value, status=200):
         body = json.dumps(value).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.end_with_safe_headers()
         self.wfile.write(body)

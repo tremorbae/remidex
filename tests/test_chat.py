@@ -173,6 +173,71 @@ ok(dashboard.mention_search("zzz") == [], "RemiliaNET can't be reached: nobody l
 dashboard.urllib.request.urlopen = real_open
 ok(get("/api/mention?q=a%20b") == 404 and get("/api/mention?q=" + "x" * 25) == 404, "only what a handle can be is looked up")
 
+# ---- user search card social status & POST /api/user-action (poke + friend)
+pb.write_json(pb.STATE_FILE, {
+    "handle": "me",
+    "friends": ["Believe"],
+    "friend_requested": {"belfort": time.time()},
+    "next_poke_at": {"Believe": time.time() + 3600},
+})
+enriched = dashboard.mention_search("bel")  # hits the 60s _mentions cache, must still reflect fresh state.json
+by_h = {p["handle"].lower(): p for p in enriched}
+ok(by_h["believe"]["can_poke"] is False and by_h["believe"]["friend_state"] == "friends",
+   f"cached mention_search reflects cooldown & friends case-insensitively ({by_h})")
+ok(by_h["belfort"]["can_poke"] is True and by_h["belfort"]["friend_state"] == "pending",
+   f"cached mention_search reflects pending outgoing friend request ({by_h})")
+
+action_calls = []
+
+
+class ActionSite:
+    def api(self, method, path, body=None):
+        action_calls.append((method, path, body))
+        if method == "POST" and path == "/api/users/newpal/poke":
+            return 200, {"ok": True}
+        if method == "GET" and path == "/api/profile/~newpal":
+            return 200, {"viewerContext": {"areFriends": False, "pendingRequestTo": False, "pendingRequestFrom": False}}
+        if method == "POST" and path == "/api/friendship/request":
+            return 200, {"ok": True}
+        return 404, {}
+
+
+orig_site_cls = dashboard.browser.Site
+dashboard.browser.Site = ActionSite
+pb.write_json(dashboard.browser.COOKIES_FILE, {"cookies": [{"name": "authToken", "value": "tok"}]})
+
+
+def post_json(path, payload):
+    code, _, raw = ask(path, payload)
+    return code, (json.loads(raw) if raw and raw.startswith(b"{") else {})
+
+
+try:
+    ok(post_json("/api/user-action", {"handle": "bad handle!", "action": "poke"})[0] == 400, "invalid handle refused")
+    ok(post_json("/api/user-action", {"handle": "newpal", "action": "wave"})[0] == 400, "invalid action refused")
+    ok(post_json("/api/user-action", {"handle": "me", "action": "poke"})[0] == 400, "self-poke refused")
+    st_code, ans = post_json("/api/user-action", {"handle": "newpal", "action": "poke"})
+    ok(st_code == 200 and ans["ok"] is True and ans["outcome"] == "poked" and ans["status"]["can_poke"] is False,
+       f"poke succeeds and disables poke icon ({ans})")
+    calls_before = len(action_calls)
+    st_code, ans2 = post_json("/api/user-action", {"handle": "newpal", "action": "poke"})
+    ok(st_code == 200 and ans2["outcome"] == "cooldown" and len(action_calls) == calls_before,
+       f"repeat poke during cooldown skips upstream call ({ans2})")
+    st_code, fans = post_json("/api/user-action", {"handle": "newpal", "action": "friend"})
+    ok(st_code == 200 and fans["ok"] is True and fans["outcome"] == "friend request sent" and fans["status"]["friend_state"] == "pending",
+       f"friend request succeeds and greys out icon as pending ({fans})")
+    calls_before = len(action_calls)
+    st_code, fans2 = post_json("/api/user-action", {"handle": "newpal", "action": "friend"})
+    ok(st_code == 200 and fans2["outcome"] == "pending" and len(action_calls) == calls_before,
+       f"repeat friend request while pending skips upstream call ({fans2})")
+    st_code, already = post_json("/api/user-action", {"handle": "believe", "action": "friend"})
+    ok(st_code == 200 and already["outcome"] == "friends", f"existing friend returns friends ({already})")
+    saved_st = pb.read_json(pb.STATE_FILE)
+    ok(saved_st["today"]["pokes"] == 1 and saved_st["today"]["friend_requests"] == 1 and "newpal" in saved_st["friend_requested"],
+       f"state.json records poke/friend counts and pending request ({saved_st})")
+finally:
+    dashboard.browser.Site = orig_site_cls
+
 # ---- Batch 3: malformed queue items purged by send_chat and Site.chat_send status 0 -> ok: None
 from remidex import browser as _browser_mod, chat as _chat_mod  # noqa: E402
 pb.write_json(pb.CHAT_OUT_FILE, {"queue": ["bad-entry", {"text": "no-id"}]})
