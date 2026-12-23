@@ -2328,7 +2328,7 @@ class Handler(BaseHTTPRequestHandler):
         ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         allowed_attach = ct in (GALLERY_TYPES if self.path == "/api/gallery/attach" else CHAT_TYPES)
         if (self.path not in ("/api/switch", "/api/social-settings", "/api/goal", "/api/make", "/api/hammers", "/api/pause", "/api/queue", "/api/profile", "/api/lock", "/api/sacrifice", "/api/step", "/api/looking", "/api/leaving",
-                              "/api/claim", "/api/restore", "/api/user-action", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
+                              "/api/claim", "/api/retry-now", "/api/restore", "/api/user-action", "/api/chat/attach", "/api/chat/send", "/api/chat/react",
                               "/api/gallery/attach", "/api/gallery/queue", "/api/gallery/item", "/api/gallery/control", "/api/gallery/list",
                               "/api/sign-in", "/api/sign-in/code", "/api/sign-in/stop") or not self.local_only()
                 or (not allowed_attach if attaching else ct != "application/json") or not origin_ok):
@@ -2389,6 +2389,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/claim":
             self.claim(request)
+            return
+        if self.path == "/api/retry-now":
+            self.retry_now()
             return
         if self.path == "/api/user-action":
             self.user_action(request)
@@ -2477,6 +2480,23 @@ class Handler(BaseHTTPRequestHandler):
         ok = outcome in ("friend request sent", "accepted their friend request")
         self.answer_json({"ok": ok, "outcome": outcome, "message": f"~{target}: {outcome}.",
                           "status": _user_social_status(target, _social_index(cur), time.time())})
+
+    def retry_now(self):
+        """POST /api/retry-now {}: clears round/craft error backoff so crafting runs right away
+        (still respecting the 5-second CRAFT_GAP between crafts and leaving poke timers intact)."""
+        if bot.read_json(bot.STATE_FILE).get("needs_login") or (not relay.active() and not browser.COOKIES_FILE.exists()):
+            self.send_error(409)
+            return
+        with bot.editing(bot.STATE_FILE):
+            st = bot.read_json(bot.STATE_FILE)
+            st["craft_check_at"] = 0
+            st["rest_until"] = 0
+            st.pop("rounds_failed", None)
+            st.pop("craft_error", None)
+            st.pop("craft_failures", None)
+            bot.write_json(bot.STATE_FILE, st)
+        _invalidate_status()
+        self.answer_json({"ok": True})
 
     def claim(self, request):
         """POST /api/claim {"action": "catchBeetle", "claimUBC", "junkFaucet" or "beetleHunt"}: its card, on manual, was
@@ -2624,6 +2644,9 @@ class Handler(BaseHTTPRequestHandler):
                     st["craft_check_at"] = 0
                     changed_state = True
                 if st.pop("craft_error", None) is not None or st.pop("craft_failures", None) is not None:
+                    changed_state = True
+                if st.pop("rounds_failed", None) is not None or (isinstance(st.get("rest_until"), (int, float)) and st["rest_until"] > time.time()):
+                    st["rest_until"] = 0
                     changed_state = True
                 if changed_state:
                     bot.write_json(bot.STATE_FILE, st)

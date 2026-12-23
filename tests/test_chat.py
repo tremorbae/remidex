@@ -249,4 +249,23 @@ zero_site.api = lambda m, p, b=None: (0, {"error": "companion_timeout"})
 zero_ans = zero_site.chat_send(1, "submit", {"text": "hi"}, {})
 ok(zero_ans["ok"] is None and "companion_timeout" in zero_ans["error"],
    f"Site.chat_send treats HTTP 0 as uncertain (ok=None) instead of definitive failure ({zero_ans})")
+
+# ---- POST /api/retry-now clears round/craft backoff while preserving poke rest timer and CRAFT_GAP=5
+from remidex import craft as _craft_mod  # noqa: E402
+far = time.time() + 900
+pb.write_json(pb.STATE_FILE, {
+    "handle": "me",
+    "rounds_failed": 12,
+    "rest_until": far,
+    "craft_check_at": far,
+    "craft_failures": 4,
+    "craft_error": {"at": time.time(), "why": "HTTP 401"},
+    "next_slot_at": far,
+})
+r_code, r_ans = post_json("/api/retry-now", {})
+r_after = pb.read_json(pb.STATE_FILE)
+ok(r_code == 200 and r_ans.get("ok") is True and r_after["craft_check_at"] == 0 and r_after["rest_until"] == 0
+   and "rounds_failed" not in r_after and "craft_error" not in r_after and "craft_failures" not in r_after
+   and r_after["next_slot_at"] == far and _craft_mod.CRAFT_GAP == 5,
+   f"POST /api/retry-now clears round/craft errors without touching poke timer or CRAFT_GAP ({r_after})")
 ok.done()
