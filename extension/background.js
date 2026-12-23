@@ -1,10 +1,13 @@
 importScripts("shared.js");
-const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge: looksCf, jwtMeta} = globalThis.RemiDexShared;
+const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge: looksCf, jwtMeta, computeExtBuild} = globalThis.RemiDexShared;
 
 const ALARM_NAME = "remidex_companion_keepalive";
+const EXT_VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "0.0.0";
+let extBuild = null;
 let cfg = null;  // {origin, handle, token}
 let cfgTouched = false;
-let state = {connected: false, cf_blocked: false, remilia_handle: null, tab_open: false, gift: null, last_error: null};
+let state = {connected: false, cf_blocked: false, remilia_handle: null, tab_open: false, gift: null, last_error: null,
+  ext_version: EXT_VERSION, ext_build: null, ext_outdated: false, latest_ext_version: null, latest_ext_build: null};
 let streamAbort = null;
 let connecting = false;
 let retryTimer = null;
@@ -59,6 +62,9 @@ function updateBadge() {
   if (state.cf_blocked) {
     chrome.action.setBadgeText({text: "CF"});
     chrome.action.setBadgeBackgroundColor({color: "#d97706"});
+  } else if (state.ext_outdated) {
+    chrome.action.setBadgeText({text: "UPD"});
+    chrome.action.setBadgeBackgroundColor({color: "#2563eb"});
   } else if (state.connected) {
     chrome.action.setBadgeText({text: "ON"});
     chrome.action.setBadgeBackgroundColor({color: "#16a34a"});
@@ -205,14 +211,49 @@ async function handleJob(job) {
   await postCompanion("/api/companion/reply", {id: job.id, ...result});
 }
 
+async function maybeSelfReload(serverBuild) {
+  if (!serverBuild || !extBuild) return;
+  const diskBuild = await computeExtBuild();
+  if (!diskBuild || diskBuild !== serverBuild || diskBuild === extBuild) return;
+  try {
+    const prev = await chrome.storage.local.get(["lastAutoReloadBuild", "lastAutoReloadAt"]);
+    const lastBuild = prev && prev.lastAutoReloadBuild;
+    const lastAt = (prev && typeof prev.lastAutoReloadAt === "number") ? prev.lastAutoReloadAt : 0;
+    if (lastBuild === diskBuild && Date.now() - lastAt < 60000) return;
+    await chrome.storage.local.set({lastAutoReloadBuild: diskBuild, lastAutoReloadAt: Date.now()});
+  } catch {}
+  chrome.runtime.reload();
+}
+
 async function sendHello() {
   await findRemiliaTab();
-  await postCompanion("/api/companion/hello", {
+  if (!extBuild) {
+    extBuild = await computeExtBuild();
+    state.ext_build = extBuild;
+  }
+  const r = await postCompanion("/api/companion/hello", {
     tab_open: state.tab_open,
     cf_blocked: state.cf_blocked,
     remilia_handle: state.remilia_handle,
+    ext_version: EXT_VERSION,
+    ...(extBuild ? {ext_build: extBuild} : {}),
     ...(state.gift ? {gift: state.gift} : {}),
   });
+  if (r && r.ok) {
+    try {
+      const data = await r.json();
+      const st = data && data.status;
+      if (st && typeof st === "object") {
+        state.ext_outdated = Boolean(st.ext_outdated);
+        state.latest_ext_version = st.latest_ext_version || null;
+        state.latest_ext_build = st.latest_ext_build || null;
+        updateBadge();
+        if (state.ext_outdated && state.latest_ext_build) {
+          await maybeSelfReload(state.latest_ext_build);
+        }
+      }
+    } catch {}
+  }
 }
 
 async function connectStream() {
@@ -312,6 +353,8 @@ function resetStream() {
 }
 
 async function init() {
+  extBuild = await computeExtBuild();
+  state.ext_build = extBuild;
   try {
     if (chrome.storage.session) {
       const sess = await chrome.storage.session.get(["companionState"]);
@@ -422,6 +465,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       resetStream();
       sendResponse({ok: true});
     });
+    return true;
+  }
+  if (msg.type === "REMIDEX_RELOAD") {
+    sendResponse({ok: true});
+    chrome.runtime.reload();
     return true;
   }
   if (msg.type === "REMIDEX_UNPAIR") {

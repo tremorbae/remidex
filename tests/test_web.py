@@ -1515,6 +1515,28 @@ finally:
     support.patch(STATE_FILE=old_slot[0], OVERRIDES_FILE=old_slot[1], GAME_FILE=old_slot[2])
     shutil.rmtree(slot_dir, ignore_errors=True)
 
+# ---- Companion extension version/build detection and GET /api/companion/version
+ext_info = web.extension_info()
+ok(isinstance(ext_info.get("version"), str) and isinstance(ext_info.get("build"), str) and len(ext_info["build"]) == 12,
+   f"extension_info returns version and 12-char build hash ({ext_info})")
+v_code, _, v_raw = ask("/api/companion/version")
+v_body = json.loads(v_raw) if v_code == 200 else {}
+ok(v_code == 200 and v_body.get("build") == ext_info["build"] and v_body.get("version") == ext_info["version"] and v_body.get("download_url") == "/companion.zip",
+   f"GET /api/companion/version matches extension_info ({v_code}, {v_body})")
+sid_ext, _ = web.relay_hub.register("ext_ver_test")
+try:
+    web.relay_hub.hello("ext_ver_test", {"tab_open": True})
+    st_missing = web.relay_hub.status("ext_ver_test")
+    ok(st_missing["ext_outdated"] is True, "connected extension without ext_build is marked outdated")
+    web.relay_hub.hello("ext_ver_test", {"ext_version": "1.0.0", "ext_build": "000000000000"})
+    st_old = web.relay_hub.status("ext_ver_test")
+    ok(st_old["ext_outdated"] is True and st_old["ext_version"] == "1.0.0", "mismatched ext_build is marked outdated")
+    web.relay_hub.hello("ext_ver_test", {"ext_version": ext_info["version"], "ext_build": ext_info["build"]})
+    st_ok = web.relay_hub.status("ext_ver_test")
+    ok(st_ok["ext_outdated"] is False and st_ok["latest_ext_build"] == ext_info["build"], "matching ext_build clears outdated flag")
+finally:
+    web.relay_hub.unregister("ext_ver_test", sid_ext)
+
 web.desks.stop_all()
 server.shutdown()
 ok.done()

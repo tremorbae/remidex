@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RemiDex Companion",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connects your signed-in RemiliaNET browser session directly to RemiDex (remidex.xyz).",
   "permissions": ["storage", "tabs", "alarms", "cookies", "scripting"],
   "host_permissions": [

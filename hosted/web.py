@@ -1569,6 +1569,10 @@ class RelayHub:
                 st["cf_blocked"] = info["cf_blocked"]
             if isinstance(info.get("remilia_handle"), str):
                 st["remilia_handle"] = norm_handle(info["remilia_handle"]) or None
+            if isinstance(info.get("ext_version"), str) and info["ext_version"].strip():
+                st["ext_version"] = info["ext_version"].strip()[:32]
+            if isinstance(info.get("ext_build"), str) and info["ext_build"].strip():
+                st["ext_build"] = info["ext_build"].strip().lower()[:32]
             if gift is not None:
                 st["gift"] = gift
         return gift
@@ -1588,6 +1592,9 @@ class RelayHub:
         with self.lock:
             st = dict(self.status_by_handle.get(handle) or {})
             conn = bool(self.streams.get(handle))
+        latest = extension_info()
+        rep_build = st.get("ext_build")
+        outdated = bool(conn and latest.get("build") and rep_build != latest["build"])
         return {
             "companion_mode": bool(self.url),
             "connected": conn,
@@ -1595,6 +1602,12 @@ class RelayHub:
             "cf_blocked": bool(st.get("cf_blocked")),
             "remilia_handle": st.get("remilia_handle"),
             "seen_at": st.get("seen_at"),
+            "ext_version": st.get("ext_version"),
+            "ext_build": rep_build,
+            "latest_ext_version": latest.get("version"),
+            "latest_ext_build": latest.get("build"),
+            "ext_outdated": outdated,
+            "download_url": "/companion.zip",
         }
 
     def call(self, req):
@@ -1849,6 +1862,42 @@ if isinstance(_existing_feed, list):
     _feed_deque.extend(e for e in _existing_feed if isinstance(e, dict))
 
 
+EXT_FILES = ("background.js", "manifest.json", "popup.html", "popup.js", "remidex_bridge.js", "remilia.js", "shared.js")
+_ext_info_cache = {"stamp": None, "info": None}
+_ext_info_lock = threading.Lock()
+
+
+def extension_info():
+    """Returns {"version", "build", "download_url"} for the repo's extension/, cached by file mtimes/sizes.
+    Matches extension/shared.js computeExtBuild() bit-for-bit."""
+    ext_dir = ROOT / "extension"
+    try:
+        key = tuple((name, (ext_dir / name).stat().st_mtime_ns, (ext_dir / name).stat().st_size) for name in EXT_FILES)
+    except OSError:
+        return {"version": None, "build": None, "download_url": "/companion.zip"}
+    with _ext_info_lock:
+        if _ext_info_cache["stamp"] == key and _ext_info_cache["info"] is not None:
+            return dict(_ext_info_cache["info"])
+    h = hashlib.sha256()
+    version = None
+    try:
+        for name in EXT_FILES:
+            raw = (ext_dir / name).read_bytes()
+            h.update(f"{name}\n{len(raw)}\n".encode("utf-8"))
+            h.update(raw)
+            h.update(b"\n")
+            if name == "manifest.json":
+                manifest = json.loads(raw.decode("utf-8"))
+                if isinstance(manifest.get("version"), str):
+                    version = manifest["version"].strip()[:32]
+    except (OSError, ValueError):
+        return {"version": version, "build": None, "download_url": "/companion.zip"}
+    info = {"version": version, "build": h.hexdigest()[:12], "download_url": "/companion.zip"}
+    with _ext_info_lock:
+        _ext_info_cache.update(stamp=key, info=info)
+    return dict(info)
+
+
 def _companion_zip_bytes():
     """Packages extension/ into a fresh zip archive in memory for GET /companion.zip."""
     ext_dir = ROOT / "extension"
@@ -1972,6 +2021,8 @@ class Handler(BaseHTTPRequestHandler):
         companion_bearer_post = path.startswith("/api/companion/") and comp_home is not None and (not origin or ext_origin or self.our_origin())
         if self.command in ("POST", "DELETE") and not (self.our_origin() or companion_bearer_post):
             return self.answer(403, b"Forbidden")
+        if path == "/api/companion/version" and self.command == "GET":
+            return self.answer_json(extension_info())
         if path in ("/companion.zip", "/extension.zip") and self.command in ("GET", "HEAD"):
             archive = _companion_zip_bytes()
             if not archive:

@@ -814,6 +814,11 @@ def diagnostics_view():
             "cf_blocked": bool(comp.get("cf_blocked")),
             "remilia_handle": comp.get("remilia_handle"),
             "seen_age_s": round(max(0.0, now - seen_at), 1) if bot.is_number(seen_at) else None,
+            "ext_version": comp.get("ext_version"),
+            "ext_build": comp.get("ext_build"),
+            "latest_ext_version": comp.get("latest_ext_version"),
+            "latest_ext_build": comp.get("latest_ext_build"),
+            "ext_outdated": bool(comp.get("ext_outdated")),
         }
     lines = log_lines()
     entries = log_entries(lines, set())

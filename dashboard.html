@@ -1359,6 +1359,15 @@ function render(full = true) {
       el("a", {href: "https://www.remilia.net", target: "_blank", rel: "noopener noreferrer", textContent: "www.remilia.net", style: "color:inherit;text-decoration:underline;font-weight:bold"}),
       " tab is open in Chrome yet."
     );
+  } else if (comp && comp.ext_outdated) {
+    banner.style.display = "block";
+    const fromV = comp.ext_version ? `v${comp.ext_version}` : "older build";
+    const toV = comp.latest_ext_version ? `v${comp.latest_ext_version}` : "latest";
+    banner.replaceChildren(
+      `RemiDex Companion extension update available (${fromV} → ${toV}) — `,
+      el("a", {href: "/companion.zip", textContent: "Download latest (.zip)", style: "color:inherit;text-decoration:underline;font-weight:bold"}),
+      ", unzip over your extension folder, then reload in chrome://extensions (v1.1.0+ auto-reloads local updates)."
+    );
   } else {
     banner.style.display = running ? "none" : "block";
     banner.textContent = "RemiDex's server is starting up. Your bot carries on in a minute.";
@@ -3897,7 +3906,7 @@ $("copyDiag").onclick = async () => {
     const lines = [
       `RemiDex Diagnostics (${new Date((d.at || Date.now() / 1000) * 1000).toISOString()})`,
       `handle=~${d.handle || "?"} relay_active=${Boolean(d.relay_active)}`,
-      `companion=${d.companion ? `conn=${d.companion.connected} tab=${d.companion.tab_open ? "open" : "closed"} cf=${d.companion.cf_blocked} remilia=~${d.companion.remilia_handle || "?"} seen=${d.companion.seen_age_s ?? "?"}s` : "none"}`,
+      `companion=${d.companion ? `conn=${d.companion.connected} tab=${d.companion.tab_open ? "open" : "closed"} cf=${d.companion.cf_blocked} remilia=~${d.companion.remilia_handle || "?"} seen=${d.companion.seen_age_s ?? "?"}s ext=${d.companion.ext_version || "?"}/${d.companion.ext_build || "?"} latest=${d.companion.latest_ext_version || "?"}/${d.companion.latest_ext_build || "?"} outdated=${Boolean(d.companion.ext_outdated)}` : "none"}`,
       `health: needs_login=${Boolean(d.health?.needs_login)} rounds_failed=${d.health?.rounds_failed || 0} rest_in_s=${d.health?.rest_in_s || 0}`,
       `bot_status: ${JSON.stringify(d.health?.bot_status || {})}`,
       "",

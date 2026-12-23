@@ -48,5 +48,39 @@
     }
   }
 
-  globalThis.RemiDexShared = {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge, jwtMeta};
+  const EXT_FILES = ["background.js", "manifest.json", "popup.html", "popup.js", "remidex_bridge.js", "remilia.js", "shared.js"];
+
+  async function computeExtBuild() {
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.getURL || !globalThis.crypto || !crypto.subtle) {
+        return null;
+      }
+      const enc = new TextEncoder();
+      const chunks = [];
+      let total = 0;
+      for (const name of EXT_FILES) {
+        const res = await fetch(chrome.runtime.getURL(name), {cache: "no-store"});
+        if (!res.ok) return null;
+        const body = new Uint8Array(await res.arrayBuffer());
+        const head = enc.encode(`${name}\n${body.length}\n`);
+        const tail = enc.encode("\n");
+        chunks.push(head, body, tail);
+        total += head.length + body.length + tail.length;
+      }
+      const buf = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        buf.set(c, off);
+        off += c.length;
+      }
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+      let hex = "";
+      for (let i = 0; i < 6; i++) hex += digest[i].toString(16).padStart(2, "0");
+      return hex;
+    } catch {
+      return null;
+    }
+  }
+
+  globalThis.RemiDexShared = {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge, jwtMeta, EXT_FILES, computeExtBuild};
 })();
