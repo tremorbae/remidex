@@ -2161,14 +2161,13 @@ function miniState(g) {  // the little screen at the top right of the craft scre
   if (comp && comp.cf_blocked) return ["bad", "✗ CF CHECK NEEDED", "OPEN WWW.REMILIA.NET IN CHROME"];
   if (comp && !comp.connected) return ["bad", "✗ EXTENSION OFFLINE", "OPEN CHROME WITH REMIDEX COMPANION"];
   if (comp && !comp.tab_open) return ["wait", "◐ OPEN REMILIA.NET", "KEEP A WWW.REMILIA.NET TAB OPEN"];
-  const c = data.crafting, t = now(), junk = what => c.side ? `${typeof c.side === "string" ? c.side : "Auto Junk Cubes"}: ${what}` : what;  // (a switch's own craft)
+  const c = data.crafting, t = now();
   const playing = (data.make && !data.make.done && !data.make.paused) || (data.goal && data.goal.left > 0 && !data.goal.paused);
-  const sideActive = Boolean(c?.side && g.wait !== "paused");
-  if (c?.doing === "crafting" && t - c.at < 30)  // (a pause lands after the craft that's already on its way)
-    return sideActive || playing ? ["ok", "▶ CRAFTING", junk(c.what), true] : ["wait", "❚❚ FINISHING UP", "THIS CRAFT, THEN IT STOPS"];
-  if (c?.doing === "next" && c.until > t - 2 && (sideActive || playing)) {
+  if (!c?.side && c?.doing === "crafting" && t - c.at < 30)  // (a pause lands after the craft that's already on its way)
+    return playing ? ["ok", "▶ CRAFTING", c.what, true] : ["wait", "❚❚ FINISHING UP", "THIS CRAFT, THEN IT STOPS"];
+  if (!c?.side && c?.doing === "next" && c.until > t - 2 && playing) {
     const left = Math.ceil(c.until - t);
-    return left > 0 ? ["wait", `◐ NEXT CRAFT IN ${left}`, junk(c.what)] : ["ok", "▶ CRAFTING", junk(c.what), true];
+    return left > 0 ? ["wait", `◐ NEXT CRAFT IN ${left}`, c.what] : ["ok", "▶ CRAFTING", c.what, true];
   }
   if (g.wait === "paused") return ["wait", "❚❚ PAUSED", "PRESS ▶ PLAY TO CARRY ON"];
   if (g.wait === "idle") return ["dim", "○ NOT CRAFTING", "NOTHING PICKED: AUTO MAKE AN ITEM OR DO A QUEST"];

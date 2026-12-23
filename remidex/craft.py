@@ -59,21 +59,19 @@ FOR_GOOD = 3650 * 86400  # a recipe the game says doesn't exist ("NOTHING HAPPEN
 PURPLE_OFF = "purple sacrifice"  # in craft_off: until when Purple Beetles aren't offered as a sacrifice (the game refused one)
 
 
-def craft_candidates(bag, slot3, settings, fallback=True):
+def craft_candidates(bag, slot3, settings, fallback=True, include_side=True):
     """The crafts toward the Auto make picked on the dashboard (a picked quest waits until it's made), else toward the
-    quest, best first. Nothing when what's picked is paused: pressing Pause pauses Auto Junk Cubes and Auto Tin Hammer
-    too, while idle (neither picked) still runs those switches on their own. When playing, with Auto Junk Cubes on,
-    loose junk goes into Junk Cubes first, and with Auto Tin Hammer on, two Junk Cubes into a Tin Hammer while you have
-    none. fallback: False for the plan's own steps only, none for waiting steps (see ready_crafts)."""
+    quest, best first. Nothing for tasks when neither is picked, or what's picked is paused: the bot only crafts tasks
+    for those. With include_side=True, Auto Junk Cubes (loose junk into Junk Cubes) and Auto Tin Hammer (two Junk Cubes
+    into a Tin Hammer while you have none) run in the background regardless of whether a task is playing, paused, or idle.
+    fallback: False for the plan's own steps only, none for waiting steps (see ready_crafts)."""
     book, catalog = recipe_book()
-    focus, make = craft_focus(bag, slot3, settings, book)
-    if focus == "paused":
-        return
     spare = usable(bag, settings)  # items switched off on the dashboard are never used
-    if settings.get("junk_cubes") and book:
+    if include_side and settings.get("junk_cubes") and book:
         yield from junk_cube_crafts(spare, book)
-    if settings.get("tin_hammer", True) and book:
+    if include_side and settings.get("tin_hammer", True) and book:
         yield from tin_hammer_crafts(bag, spare, book)
+    focus, make = craft_focus(bag, slot3, settings, book)
     picks = step_picks(focus, settings)  # steps picked on the dashboard: skipped ones done last of all, the "first" one first
     skipped = set(picks["skipped"])
     if focus == "make":
@@ -142,12 +140,14 @@ def risky(label, mode):
     return mode == SMASH and r is not None and long_shot(r)
 
 
-def next_craft(bag, slot3, settings, off):
+def next_craft(bag, slot3, settings, off, include_side=True):
     """The craft to do now: (label, Assemble or Smash, items, hammer, the beetle it sacrifices, what the plan wants from it,
     where it's from: 0 the plan, 2 a plan for a waiting step, see ready_crafts), or None. off holds recipes
-    switched off (and PURPLE_OFF)."""
+    switched off (and PURPLE_OFF). include_side=False skips Auto Junk Cubes and Auto Tin Hammer background crafts."""
     spare, purple, picks = usable(bag, settings), off.get(PURPLE_OFF, 0) <= time.time(), focus_picks(bag, slot3, settings)
-    for label, mode, items, aim, source in craft_candidates(bag, slot3, settings):
+    for label, mode, items, aim, source in craft_candidates(bag, slot3, settings, include_side=include_side):
+        if not include_side and side_craft(settings, label):
+            continue
         if off.get(label, 0) > time.time() or (sacrifice := pick_sacrifice(spare, label, mode, items, purple, picks["sacrifice"].get(label), settings.get("sacrifice"))) is None:
             continue
         if (hammer := pick_hammer(spare, mode, items, slot3, settings, risky(label, mode), sacrifice, picks["hammer"].get(label))) is not None:
@@ -167,7 +167,8 @@ def craft_wait(bag, slot3, settings, off):
     if focus in ("idle", "paused"):
         return focus
     now = time.time()
-    first = next((c for c in craft_candidates(bag, slot3, settings, fallback=False) if off.get(c[0], 0) <= now), None)
+    first = next((c for c in craft_candidates(bag, slot3, settings, fallback=False, include_side=False)
+                  if off.get(c[0], 0) <= now and not side_craft(settings, c[0])), None)
     if first is not None and len(first[2]) == 3 and not slot3:
         return "slot3"
     if first is None or first[1] != SMASH:
@@ -206,15 +207,17 @@ def log_screen(bag, cards, mode, items, hammer, body, sacrifice=SACRIFICE):
 
 
 def crafting_now(doing, what=None, side=None, until=None):
-    """Tells the craft screen's little status screen what crafting is doing this moment: "next" (counting down to what,
-    until then), "crafting" (what) or "done" (the run is over). side: the switch it's for, not the task (see side_craft)."""
+    """Tells the craft screen's little status screen what BeetleCraft is doing this moment: "next" (counting down to what,
+    until then), "crafting" (what) or "done" (the run is over). side crafts run in the background without calling this."""
     write_json(CRAFT_NOW_FILE, {"at": time.time(), "doing": doing, "what": what, "side": side, "until": until})
 
 
 def count_down(site, what, side, saved):
-    """The CRAFT_GAP seconds before a craft, shown counting down. False if anything was saved on the dashboard meanwhile
-    (a pause, say; saved: overrides.json as the run began), and then the craft doesn't go."""
-    crafting_now("next", what, side, time.time() + CRAFT_GAP)
+    """The CRAFT_GAP seconds before a craft, shown counting down on BeetleCraft for task crafts only (side crafts wait in
+    the background without touching CRAFT_NOW_FILE). False if anything was saved on the dashboard meanwhile (a pause or
+    switch change; saved: overrides.json as the run began), and then the craft doesn't go."""
+    if not side:
+        crafting_now("next", what, None, time.time() + CRAFT_GAP)
     for _ in range(CRAFT_GAP):
         if stamp(OVERRIDES_FILE) != saved:
             return False
@@ -314,13 +317,18 @@ def beetlecraft(site, state, settings):
             break
         label, mode, items, hammer, sacrifice, aim, source = step
         what, how = describe_craft(bag, mode, items, hammer, sacrifice)
-        side = side_craft(settings, label)  # (an Auto Junk Cubes or Auto Tin Hammer craft, not the task's)
+        side = side_craft(settings, label)  # (an Auto Junk Cubes or Auto Tin Hammer background craft, not BeetleCraft's)
         task = None if side else task_id(craft_focus(bag, slot3, settings, book)[0], settings)
-        shown = True
+        if side and shown:
+            crafting_now("done")
+            shown = False
+        elif not side:
+            shown = True
         if not count_down(site, what, side, saved):  # paused, stopped or changed on the dashboard: not with what was picked before
             stop_run(state)
             return
-        crafting_now("crafting", what, side)
+        if not side:
+            crafting_now("crafting", what)
         slots = items + [""] * (3 - len(items))
         payload = {"type": mode, "slot1": slots[0], "slot2": slots[1], "slot3": slots[2], "slot4": "",
                    "sacrifice": sacrifice, "hammer": hammer}

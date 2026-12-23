@@ -106,20 +106,60 @@ ok(c_on["now"] is None and c_th["now"] is None, "craft_console omits active Auto
 ok([d[2] for d in c_on["done"]] == ["Monarch"] and c_on["count"] == 1, f"craft_console hides Junk Cube and Tin Hammer when auto switches are on ({c_on['done']}, count={c_on['count']})")
 ok([d[2] for d in c_off["done"]] == ["Junk Cube", "Tin Hammer", "Monarch"] and c_off["count"] == 3, "craft_console keeps them when auto switches are off")
 
-# ---- pausing Auto Make / Quest pauses Auto Junk Cubes and Auto Tin Hammer too (idle still runs them)
+# ---- Auto Junk Cubes and Auto Tin Hammer run in the background, never inside BeetleCraft (playing, paused or idle)
 paused_make = {**make("moss"), "paused": True}
 paused_jc = {**settings("moss", junk_cubes=True, tin_hammer=True), "make": paused_make}
 loose_and_cubes = bag({"bottle_cap": 2, "junk_cube_t1": 2}, [])
-ok(not list(pb.craft_candidates(loose_and_cubes, True, paused_jc)) and pb.next_craft(loose_and_cubes, True, paused_jc, {}) is None
+ok(pb.next_craft(loose_and_cubes, True, paused_jc, {})[0] == pb.JUNK_CUBE_CRAFT,
+   "paused Auto Make: Auto Junk Cubes still runs in the background")
+ok(pb.next_craft(loose_and_cubes, True, paused_jc, {}, include_side=False) is None
    and pb.craft_wait(loose_and_cubes, True, paused_jc, {}) == "paused",
-   "paused Auto Make: Auto Junk Cubes and Auto Tin Hammer pause too")
+   "paused Auto Make: BeetleCraft ignores Auto Junk Cubes and stays paused")
+paused_th = {**settings("moss", junk_cubes=False, tin_hammer=True), "make": paused_make}
+cubes_only = bag({"junk_cube_t1": 2}, [])
+ok(pb.next_craft(cubes_only, True, paused_th, {})[0] == pb.TIN_HAMMER_CRAFT
+   and pb.next_craft(cubes_only, True, paused_th, {}, include_side=False) is None
+   and pb.craft_wait(cubes_only, True, paused_th, {}) == "paused",
+   "paused Auto Make: Auto Tin Hammer runs in the background while BeetleCraft stays paused")
 paused_both = {**paused_jc, "goal": "tesseract", "goal_again": True, "goal_paused": True, "goal_set_at": 1.0}
-ok(pb.next_craft(loose_and_cubes, True, paused_both, {}) is None and pb.craft_wait(loose_and_cubes, True, paused_both, {}) == "paused",
-   "paused Auto Make and paused Quest: side crafts stay paused")
-quest_playing = {**paused_jc, "goal": "tesseract", "goal_again": True, "goal_paused": False, "goal_set_at": 1.0}
-ok(pb.next_craft(loose_and_cubes, True, quest_playing, {})[0] == pb.JUNK_CUBE_CRAFT,
-   "paused Auto Make while a Quest is playing: Auto Junk Cubes still runs")
+ok(pb.next_craft(loose_and_cubes, True, paused_both, {})[0] == pb.JUNK_CUBE_CRAFT
+   and pb.next_craft(loose_and_cubes, True, paused_both, {}, include_side=False) is None
+   and pb.craft_wait(loose_and_cubes, True, paused_both, {}) == "paused",
+   "paused Auto Make and Quest: background crafts run while BeetleCraft stays paused")
 idle_jc = {**settings("moss", junk_cubes=True, tin_hammer=True), "make": None}
-ok(pb.next_craft(loose_and_cubes, True, idle_jc, {})[0] == pb.JUNK_CUBE_CRAFT,
-   "idle (nothing picked): Auto Junk Cubes still runs on its own")
+ok(pb.next_craft(loose_and_cubes, True, idle_jc, {})[0] == pb.JUNK_CUBE_CRAFT
+   and pb.next_craft(loose_and_cubes, True, idle_jc, {}, include_side=False) is None
+   and pb.craft_wait(loose_and_cubes, True, idle_jc, {}) == "idle",
+   "idle (nothing picked): Auto Junk Cubes runs in the background while BeetleCraft stays idle")
+smash_no_hammer = bag({"junk_cube_t1": 2, "pond": 1, "pollen_rare": 1, "green": 3}, [])
+ok(pb.next_craft(smash_no_hammer, True, settings("moss", tin_hammer=True), {}, include_side=False) is None
+   and pb.craft_wait(smash_no_hammer, True, settings("moss", tin_hammer=True), {}) == "hammer",
+   "playing Auto Make needing a hammer: BeetleCraft waits on hammer while Auto Tin Hammer forges it in the background")
+
+# ---- background crafts keep the 5s wait and don't touch craft_now.json or task_logs
+now_file = tmp / "craft_now.json"
+support.patch(CRAFT_NOW_FILE=now_file, GAME_FILE=tmp / "game.json")
+bg_states, bg_waits = [], []
+bg_game = {"inventory": {"bottle_cap": 2}, "crafting_slot3_unlocked": True, "hammers": []}
+bg_after = {"inventory": {"junk_cube_t1": 1}, "crafting_slot3_unlocked": True, "hammers": []}
+
+
+class BgSite:
+    def api(self, method, path, body=None):
+        return (200, bg_game) if path == "/api/beetle/user" else (200, cards)
+
+    def signed_api(self, method, path, body=None):
+        return 200, {"message": "SUCCESS", "result": {"beetle": "junk_cube_t1", "beetle_name": "Junk Cube"}, "user": bg_after}
+
+    def wait(self, s):
+        bg_waits.append(s)
+        bg_states.append(pb.read_json(now_file))
+
+
+from remidex import craft as craft_mod  # noqa: E402
+now_file.write_text("{}")
+bg_state = {"handle": "me"}
+pb.beetlecraft(BgSite(), bg_state, paused_jc)
+ok(sum(bg_waits) == craft_mod.CRAFT_GAP and all(not st for st in bg_states) and not pb.read_json(now_file) and not bg_state.get("task_logs"),
+   f"background Auto Junk Cubes waits {craft_mod.CRAFT_GAP}s without writing craft_now.json or task_logs (waits={bg_waits}, now={bg_states})")
 ok.done()

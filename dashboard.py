@@ -1933,7 +1933,7 @@ def status(_companion=None):
                           int(now // 60)], sort_keys=True, default=str)
         with _next_lock:
             if _next["for"] != key:  # (planning it is most of the work: only again when something it depends on changes)
-                step = bot.next_craft(bag, slot3, settings, off)
+                step = bot.next_craft(bag, slot3, settings, off, include_side=False)
                 _next.update({"for": key, "step": step, "wait": bot.craft_wait(bag, slot3, settings, off) if not step else None})
             step, next_wait = _next["step"], _next["wait"]
         result["game"] = {
