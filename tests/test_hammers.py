@@ -105,4 +105,21 @@ c_off = dashboard.craft_console(smash, True, {**settings("moss", tin_hammer=Fals
 ok(c_on["now"] is None and c_th["now"] is None, "craft_console omits active Auto Junk Cubes and Auto Tin Hammer side crafts")
 ok([d[2] for d in c_on["done"]] == ["Monarch"] and c_on["count"] == 1, f"craft_console hides Junk Cube and Tin Hammer when auto switches are on ({c_on['done']}, count={c_on['count']})")
 ok([d[2] for d in c_off["done"]] == ["Junk Cube", "Tin Hammer", "Monarch"] and c_off["count"] == 3, "craft_console keeps them when auto switches are off")
+
+# ---- pausing Auto Make / Quest pauses Auto Junk Cubes and Auto Tin Hammer too (idle still runs them)
+paused_make = {**make("moss"), "paused": True}
+paused_jc = {**settings("moss", junk_cubes=True, tin_hammer=True), "make": paused_make}
+loose_and_cubes = bag({"bottle_cap": 2, "junk_cube_t1": 2}, [])
+ok(not list(pb.craft_candidates(loose_and_cubes, True, paused_jc)) and pb.next_craft(loose_and_cubes, True, paused_jc, {}) is None
+   and pb.craft_wait(loose_and_cubes, True, paused_jc, {}) == "paused",
+   "paused Auto Make: Auto Junk Cubes and Auto Tin Hammer pause too")
+paused_both = {**paused_jc, "goal": "tesseract", "goal_again": True, "goal_paused": True, "goal_set_at": 1.0}
+ok(pb.next_craft(loose_and_cubes, True, paused_both, {}) is None and pb.craft_wait(loose_and_cubes, True, paused_both, {}) == "paused",
+   "paused Auto Make and paused Quest: side crafts stay paused")
+quest_playing = {**paused_jc, "goal": "tesseract", "goal_again": True, "goal_paused": False, "goal_set_at": 1.0}
+ok(pb.next_craft(loose_and_cubes, True, quest_playing, {})[0] == pb.JUNK_CUBE_CRAFT,
+   "paused Auto Make while a Quest is playing: Auto Junk Cubes still runs")
+idle_jc = {**settings("moss", junk_cubes=True, tin_hammer=True), "make": None}
+ok(pb.next_craft(loose_and_cubes, True, idle_jc, {})[0] == pb.JUNK_CUBE_CRAFT,
+   "idle (nothing picked): Auto Junk Cubes still runs on its own")
 ok.done()

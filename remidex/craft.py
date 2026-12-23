@@ -61,17 +61,19 @@ PURPLE_OFF = "purple sacrifice"  # in craft_off: until when Purple Beetles aren'
 
 def craft_candidates(bag, slot3, settings, fallback=True):
     """The crafts toward the Auto make picked on the dashboard (a picked quest waits until it's made), else toward the
-    quest, best first. Nothing when neither is picked, or what's picked is paused: the bot only crafts for those.
-    With Auto Junk Cubes on, loose junk goes into Junk Cubes first, and with Auto Tin Hammer on, two Junk Cubes into a
-    Tin Hammer while you have none, whatever else is going on. fallback: False for the
-    plan's own steps only, none for waiting steps (see ready_crafts)."""
+    quest, best first. Nothing when what's picked is paused: pressing Pause pauses Auto Junk Cubes and Auto Tin Hammer
+    too, while idle (neither picked) still runs those switches on their own. When playing, with Auto Junk Cubes on,
+    loose junk goes into Junk Cubes first, and with Auto Tin Hammer on, two Junk Cubes into a Tin Hammer while you have
+    none. fallback: False for the plan's own steps only, none for waiting steps (see ready_crafts)."""
     book, catalog = recipe_book()
+    focus, make = craft_focus(bag, slot3, settings, book)
+    if focus == "paused":
+        return
     spare = usable(bag, settings)  # items switched off on the dashboard are never used
     if settings.get("junk_cubes") and book:
         yield from junk_cube_crafts(spare, book)
     if settings.get("tin_hammer", True) and book:
         yield from tin_hammer_crafts(bag, spare, book)
-    focus, make = craft_focus(bag, slot3, settings, book)
     picks = step_picks(focus, settings)  # steps picked on the dashboard: skipped ones done last of all, the "first" one first
     skipped = set(picks["skipped"])
     if focus == "make":

@@ -2163,9 +2163,10 @@ function miniState(g) {  // the little screen at the top right of the craft scre
   if (comp && !comp.tab_open) return ["wait", "◐ OPEN REMILIA.NET", "KEEP A WWW.REMILIA.NET TAB OPEN"];
   const c = data.crafting, t = now(), junk = what => c.side ? `${typeof c.side === "string" ? c.side : "Auto Junk Cubes"}: ${what}` : what;  // (a switch's own craft)
   const playing = (data.make && !data.make.done && !data.make.paused) || (data.goal && data.goal.left > 0 && !data.goal.paused);
+  const sideActive = Boolean(c?.side && g.wait !== "paused");
   if (c?.doing === "crafting" && t - c.at < 30)  // (a pause lands after the craft that's already on its way)
-    return c.side || playing ? ["ok", "▶ CRAFTING", junk(c.what), true] : ["wait", "❚❚ FINISHING UP", "THIS CRAFT, THEN IT STOPS"];
-  if (c?.doing === "next" && c.until > t - 2 && (c.side || playing)) {
+    return sideActive || playing ? ["ok", "▶ CRAFTING", junk(c.what), true] : ["wait", "❚❚ FINISHING UP", "THIS CRAFT, THEN IT STOPS"];
+  if (c?.doing === "next" && c.until > t - 2 && (sideActive || playing)) {
     const left = Math.ceil(c.until - t);
     return left > 0 ? ["wait", `◐ NEXT CRAFT IN ${left}`, junk(c.what)] : ["ok", "▶ CRAFTING", junk(c.what), true];
   }
