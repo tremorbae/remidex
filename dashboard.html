@@ -968,7 +968,7 @@
 
     <div class="col right">
       <section class="module grow half">
-        <div class="header"><div class="tabs" id="tabs"></div></div>
+        <div class="header"><div class="tabs" id="tabs"></div><div class="rbadges"><button class="headbtn" type="button" id="copyDiag" title="Copy redacted runtime diagnostics and recent Console errors" hidden>COPY DIAG</button></div></div>
         <div class="feed" id="log"></div>
       </section>
       <section class="module grow half" id="remilia">
@@ -3884,9 +3884,37 @@ loadRemilia(); setInterval(() => { if (mine.size || ++rTicks % 4 === 0) loadRemi
 
 $("tabs").append(...TABS.map(([k, , en]) => {
   const t = el("div", {className: "tab plain" + (k === filter ? " active" : "")}, en);
-  t.onclick = () => { filter = k; [...$("tabs").children].forEach(c => c.classList.toggle("active", c === t)); logSig = ""; renderLog(); };
+  t.onclick = () => { filter = k; [...$("tabs").children].forEach(c => c.classList.toggle("active", c === t)); $("copyDiag").hidden = k !== "problem"; logSig = ""; renderLog(); };
   return t;
 }));
+$("copyDiag").onclick = async () => {
+  const btn = $("copyDiag");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/diagnostics", {cache: "no-store"});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    const lines = [
+      `RemiDex Diagnostics (${new Date((d.at || Date.now() / 1000) * 1000).toISOString()})`,
+      `handle=~${d.handle || "?"} relay_active=${Boolean(d.relay_active)}`,
+      `companion=${d.companion ? `conn=${d.companion.connected} tab=${d.companion.tab_open ? "open" : "closed"} cf=${d.companion.cf_blocked} remilia=~${d.companion.remilia_handle || "?"} seen=${d.companion.seen_age_s ?? "?"}s` : "none"}`,
+      `health: needs_login=${Boolean(d.health?.needs_login)} rounds_failed=${d.health?.rounds_failed || 0} rest_in_s=${d.health?.rest_in_s || 0}`,
+      `bot_status: ${JSON.stringify(d.health?.bot_status || {})}`,
+      "",
+      "Recent problems:",
+      ...(d.recent_problems?.length ? d.recent_problems.map(p => `  ${p.at} ${p.text}`) : ["  (none)"]),
+      "",
+      "Last log lines:",
+      ...(d.last_log_lines?.length ? d.last_log_lines.map(l => `  ${l.at} [${l.kind}] ${l.text}`) : ["  (none)"]),
+    ];
+    await navigator.clipboard.writeText(lines.join("\n"));
+    btn.textContent = "COPIED";
+  } catch {
+    btn.textContent = "COPY FAILED";
+  } finally {
+    setTimeout(() => { btn.textContent = "COPY DIAG"; btn.disabled = false; }, 1800);
+  }
+};
 
 let live = false, lastRefresh = 0, refreshTimer = null, activeStream = null, streamRetryTimer = null, streamBackoffMs = 3000;
 let refreshSeq = 0;

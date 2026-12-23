@@ -30,5 +30,23 @@
       || text.includes("Enable JavaScript and cookies to continue");
   }
 
-  globalThis.RemiDexShared = {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge};
+  function jwtMeta(token) {
+    try {
+      if (typeof token !== "string") return {expired: false, exp_in_s: null};
+      const parts = token.split(".");
+      if (parts.length !== 3) return {expired: false, exp_in_s: null};
+      const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+      const pad = b64.length % 4 ? "=".repeat(4 - (b64.length % 4)) : "";
+      const payload = JSON.parse(atob(b64 + pad));
+      if (!payload || typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+        return {expired: false, exp_in_s: null};
+      }
+      const expIn = Math.round(payload.exp - Date.now() / 1000);
+      return {expired: expIn <= 0, exp_in_s: expIn};
+    } catch {
+      return {expired: false, exp_in_s: null};
+    }
+  }
+
+  globalThis.RemiDexShared = {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge, jwtMeta};
 })();

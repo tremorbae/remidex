@@ -1607,11 +1607,12 @@ class RelayHub:
         call_id = secrets.token_hex(12)
         ev = threading.Event()
         url = req.get("url") or ""
+        method = str(req.get("method") or "GET").upper()
         with self.lock:
-            self.pending[call_id] = {"handle": handle, "url": url, "event": ev, "result": None}
+            self.pending[call_id] = {"handle": handle, "method": method, "url": url, "t0": time.monotonic(), "event": ev, "result": None}
         job = {
             "id": call_id,
-            "method": req.get("method") or "GET",
+            "method": method,
             "url": url,
             "headers": req.get("headers") or {},
             "body": req.get("body"),
@@ -1661,27 +1662,63 @@ class RelayHub:
             except Exception:
                 sample = b""
         cf = bool(data.get("cf_challenge")) or relay.has_cf_challenge(st, hdrs, sample)
+        raw_meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        meta = {}
+        if raw_meta.get("via") in ("tab", "sw"):
+            meta["via"] = raw_meta["via"]
+        if isinstance(raw_meta.get("ms"), (int, float)) and not isinstance(raw_meta.get("ms"), bool):
+            meta["ms"] = max(0, int(raw_meta["ms"]))
+        if raw_meta.get("auth_src") in ("cookie", "localStorage", "sessionStorage", "header", "none"):
+            meta["auth_src"] = raw_meta["auth_src"]
+        if isinstance(raw_meta.get("auth_expired"), bool):
+            meta["auth_expired"] = raw_meta["auth_expired"]
+        if isinstance(raw_meta.get("tab_err"), str) and raw_meta["tab_err"]:
+            meta["tab_err"] = raw_meta["tab_err"][:120]
+        log_msg = None
         with self.lock:
             entry = self.pending.get(call_id)
             if not entry or entry["handle"] != handle:
                 return False
             info = self.status_by_handle.setdefault(handle, {})
             info["seen_at"] = time.time()
-            call_host = (urllib.parse.urlparse(entry.get("url") or "").hostname or "").lower()
+            call_url = entry.get("url") or ""
+            call_host = (urllib.parse.urlparse(call_url).hostname or "").lower()
+            call_path = urllib.parse.urlparse(call_url).path or call_url
+            if "ms" not in meta and isinstance(entry.get("t0"), (int, float)):
+                meta["ms"] = max(0, int((time.monotonic() - entry["t0"]) * 1000))
             if cf:
                 info["cf_blocked"] = True
             elif st > 0 and call_host != "pfp.remilia.net":
                 info["cf_blocked"] = False
+            err_val = data.get("error")
             entry["result"] = {
                 "status": st,
                 "headers": hdrs,
                 "text": txt,
                 "body_b64": b64,
                 "cf_challenge": cf,
-                "error": data.get("error"),
+                "error": err_val,
+                "meta": meta,
             }
+            if cf or err_val or st in (0, 401, 403, 429) or st >= 500:
+                bits = [f"HTTP {st}"]
+                if meta.get("via"):
+                    bits.append(f"via={meta['via']}")
+                if meta.get("auth_src"):
+                    bits.append(f"auth={meta['auth_src']}{'(expired)' if meta.get('auth_expired') else ''}")
+                if "ms" in meta:
+                    bits.append(f"ms={meta['ms']}")
+                if cf:
+                    bits.append("cf=true")
+                if err_val:
+                    bits.append(f"err={str(err_val)[:80]}")
+                if meta.get("tab_err"):
+                    bits.append(f"tab_err={meta['tab_err'][:80]}")
+                log_msg = f"Relay: ~{handle} {entry.get('method') or 'GET'} {call_path[:80]} -> {' '.join(bits)}"
             entry["event"].set()
-            return True
+        if log_msg:
+            log(log_msg)
+        return True
 
 
 sessions, desks, scheduler, relay_hub = None, Desks(), None, RelayHub()

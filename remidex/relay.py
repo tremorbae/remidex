@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -10,6 +11,13 @@ import urllib.request
 from remidex.core import SITE
 
 _CF_MARKERS = ("challenges.cloudflare.com", "<title>Just a moment...</title>", "Enable JavaScript and cookies to continue")
+_LAST_META = threading.local()
+
+
+def last_meta():
+    """Diagnostic metadata (via, ms, auth_src, auth_expired, tab_err) from this thread's last relay.request() call."""
+    m = getattr(_LAST_META, "value", None)
+    return dict(m) if isinstance(m, dict) else {}
 
 
 def url():
@@ -77,6 +85,7 @@ def request(handle, method, target, body=None, binary_body=None, headers=None, t
 
     Returns (status_code, resp_headers_dict, raw_bytes, cf_challenge, error_code).
     """
+    _LAST_META.value = {}
     base = url()
     if not base:
         return 0, {}, b"", False, "relay_inactive"
@@ -137,4 +146,6 @@ def request(handle, method, target, body=None, binary_body=None, headers=None, t
         data_bytes = b""
     cf = bool(raw.get("cf_challenge")) or has_cf_challenge(st, resp_headers, data_bytes[:4096])
     err = raw.get("error")
+    meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+    _LAST_META.value = {k: meta[k] for k in ("via", "ms", "auth_src", "auth_expired", "tab_err") if k in meta}
     return st, resp_headers, data_bytes, cf, (str(err) if err is not None else None)

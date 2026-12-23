@@ -1,7 +1,7 @@
 (() => {
   if (window.__remidexRemiliaLoaded) return;
   window.__remidexRemiliaLoaded = true;
-  const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge} = globalThis.RemiDexShared;
+  const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge, jwtMeta} = globalThis.RemiDexShared;
 
   function cookieValue(name) {
     for (const part of document.cookie.split(";")) {
@@ -19,30 +19,43 @@
     return null;
   }
 
-  function authTokenFromStorage() {
-    const ck = cookieValue("authToken");
-    if (ck) return ck;
+  function authTokenInfo() {
+    const candidates = [["cookie", cookieValue("authToken")]];
     try {
-      for (const store of [localStorage, sessionStorage]) {
+      for (const [src, store] of [["localStorage", localStorage], ["sessionStorage", sessionStorage]]) {
         const direct = store.getItem("authToken") || store.getItem("access_token");
-        if (direct && direct.split(".").length === 3) return direct;
+        if (direct && direct.split(".").length === 3) candidates.push([src, direct]);
       }
     } catch {}
-    return null;
+    let expiredSrc = null;
+    for (const [src, tok] of candidates) {
+      if (!tok) continue;
+      const meta = jwtMeta(tok);
+      if (!meta.expired) return {token: tok, src, expired: false};
+      if (!expiredSrc) expiredSrc = src;
+    }
+    return {token: null, src: expiredSrc || "none", expired: Boolean(expiredSrc)};
   }
 
   async function doFetch(msg) {
+    const t0 = Date.now();
+    let authSrc = "none";
+    let authExpired = false;
     try {
       const targetUrl = new URL(msg.url, location.origin);
       if (targetUrl.origin !== location.origin) {
-        return {status: 403, error: "cross_origin_disallowed"};
+        return {status: 403, error: "cross_origin_disallowed", meta: {via: "tab", ms: Date.now() - t0, auth_src: authSrc, auth_expired: authExpired}};
       }
       const headers = new Headers(msg.headers || {});
       headers.delete("User-Agent");
       headers.delete("Cookie");
-      if (!headers.has("Authorization")) {
-        const tok = authTokenFromStorage();
-        if (tok) headers.set("Authorization", "Bearer " + tok);
+      if (headers.has("Authorization")) {
+        authSrc = "header";
+      } else {
+        const info = authTokenInfo();
+        authSrc = info.src;
+        authExpired = info.expired;
+        if (info.token) headers.set("Authorization", "Bearer " + info.token);
       }
       const method = String(msg.method || "GET").toUpperCase();
       const init = {
@@ -61,10 +74,11 @@
       const res = await fetch(targetUrl.pathname + targetUrl.search, init);
       const respHeaders = {};
       res.headers.forEach((v, k) => { respHeaders[k] = v; });
+      const meta = {via: "tab", ms: Date.now() - t0, auth_src: authSrc, auth_expired: authExpired};
       const ct = res.headers.get("content-type") || "";
       if (isBinaryType(ct)) {
         const buf = new Uint8Array(await res.arrayBuffer());
-        return {status: res.status, headers: respHeaders, body_b64: bytesToB64(buf), cf_challenge: looksCfChallenge(res.status, respHeaders, "")};
+        return {status: res.status, headers: respHeaders, body_b64: bytesToB64(buf), cf_challenge: looksCfChallenge(res.status, respHeaders, ""), meta};
       }
       const text = await res.text();
       return {
@@ -72,9 +86,10 @@
         headers: respHeaders,
         text,
         cf_challenge: looksCfChallenge(res.status, respHeaders, text.slice(0, 32768)),
+        meta,
       };
     } catch (e) {
-      return {status: 0, error: String(e && e.message ? e.message : e)};
+      return {status: 0, error: String(e && e.message ? e.message : e), meta: {via: "tab", ms: Date.now() - t0, auth_src: authSrc, auth_expired: authExpired}};
     }
   }
 
@@ -100,14 +115,22 @@
   async function reportState() {
     let cf = document.title.includes("Just a moment");
     let handle = null;
+    let whoamiErr = null;
     if (!cf) {
       try {
         const r = await doFetch({method: "GET", url: location.origin + "/api/profile/whoami", headers: {Accept: "application/json"}});
-        if (r.cf_challenge) cf = true;
-        else if (r.status === 200 && r.text) {
+        if (r.cf_challenge) {
+          cf = true;
+          whoamiErr = "Cloudflare challenge on whoami";
+        } else if (r.status === 200 && r.text) {
           const d = JSON.parse(r.text);
           const u = d && (d.user || d);
           handle = (u && (u.handle || u.userHandle || u.username)) || null;
+        } else if (r.status) {
+          const src = r.meta && r.meta.auth_src ? ` auth=${r.meta.auth_src}${r.meta.auth_expired ? "(expired)" : ""}` : "";
+          whoamiErr = `whoami HTTP ${r.status}${src}`;
+        } else if (r.error) {
+          whoamiErr = `whoami error: ${String(r.error).slice(0, 80)}`;
         }
       } catch {}
     }
@@ -116,7 +139,7 @@
     lastGiftSig = JSON.stringify(gift);
     if (!handle) stopChatWs();
     else if (feedLeaderActive && !chatWs && !chatWsTimer) openChatWs();
-    chrome.runtime.sendMessage({type: "REMILIA_TAB_HELLO", cf_blocked: cf, remilia_handle: handle, gift}, () => {
+    chrome.runtime.sendMessage({type: "REMILIA_TAB_HELLO", cf_blocked: cf, remilia_handle: handle, gift, whoami_error: whoamiErr}, () => {
       void chrome.runtime.lastError;
     });
   }

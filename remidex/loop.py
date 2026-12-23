@@ -226,7 +226,11 @@ def chrome_session(state, settings):
     try:
         opened, first, last_react, poked = time.time(), True, 0, 0
         views_until, viewed = None, False  # (viewed: no more profile views this round)
-        site.require_sign_in()
+        site._check_reason = "round start"
+        try:
+            site.require_sign_in()
+        finally:
+            site._check_reason = None
         if profile_edit_waiting():
             apply_profile_edit(site, state)
         if claims_waiting():
@@ -382,9 +386,9 @@ def run_round():
             else:
                 again = "trying again after the usual rest"
             if isinstance(e, (RuntimeError, OSError)):
-                log(hiccup(e) or f"Error: {e} ({again})")
+                log(hiccup(e) or f"Error: {e} [round_fail={failed}] ({again})")
             else:
-                log(f"Error: something unexpected ({type(e).__name__}: {e}); {again}.")
+                log(f"Error: something unexpected ({type(e).__name__}: {e}) [round_fail={failed}]; {again}.")
                 traceback.print_exc()  # (the details, for working out what happened)
         failed = state.get("rounds_failed", 0)
         if failed == 1:

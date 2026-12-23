@@ -41,6 +41,37 @@ said = [m for m in logs if "Profile views" in m]
 ok(len(said) == 1 and ": 61 since" in said[0], f"after an hour: one line with them all ({said})")
 social.time.time = real_time
 
+# ---- structured diagnostics, redaction, soft-error poke guard, and /api/diagnostics
+from remidex import browser as _bdiag, relay as _rdiag  # noqa: E402
+scrubbed = _bdiag._redact_snippet("Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghij.klmnopqrstuv {\"msg\":\"bad\"}")
+ok("eyJ" not in scrubbed and "[redacted]" in scrubbed and "bad" in scrubbed, f"redacts Bearer/JWT tokens ({scrubbed})")
+diag_str = _bdiag.format_diag({"method": "GET", "path": "/api/profile/whoami", "status": 401, "via": "tab", "auth_src": "cookie", "auth_expired": True, "ms": 142, "body": "{\"error\":\"Unauthorized\"}"})
+ok("HTTP 401" in diag_str and "via=tab" in diag_str and "auth=cookie(expired)" in diag_str and "ms=142" in diag_str, f"format_diag formats full context ({diag_str})")
+diag_site = _bdiag.Site.__new__(_bdiag.Site)
+diag_site.direct = False
+diag_site.cookies = {}
+diag_site.last_diag = {"method": "GET", "path": "/api/profile/whoami", "status": 401, "via": "tab", "auth_src": "cookie", "auth_expired": True, "ms": 50, "body": "{\"error\":\"expired\"}"}
+diag_site.signed_in_handle = lambda wait=3: (None, 401)
+diag_site._relay_handle = lambda: "tester"
+orig_ra, orig_rs = _rdiag.active, _rdiag.status
+_rdiag.active = lambda: True
+_rdiag.status = lambda h: {"connected": True, "tab_open": True, "cf_blocked": False, "remilia_handle": "tester", "seen_at": time.time() - 5}
+try:
+    diag_site.require_sign_in(reason="poke_next")
+    ok(False, "require_sign_in should raise on 401")
+except RuntimeError as exc:
+    msg = str(exc)
+    ok("Sign in to www.remilia.net" in msg and "step=poke_next" in msg and "via=tab" in msg and "auth=cookie(expired)" in msg and "conn=True" in msg,
+       f"require_sign_in includes step, relay meta, and hub state ({msg})")
+finally:
+    _rdiag.active, _rdiag.status = orig_ra, orig_rs
+soft_site = type("SoftSite", (), {"api": lambda self, m, p, b=None: (200, {"success": False, "error": "rate_limited"}), "wait": lambda self, s: None})()
+soft_map = {}
+ok(social.poke(soft_site, "alice", soft_map) == "failed" and "alice" not in soft_map, "poke rejects 2xx soft-error JSON bodies")
+diag_out = dashboard.diagnostics_view()
+ok(isinstance(diag_out.get("health"), dict) and isinstance(diag_out.get("recent_problems"), list) and "last_log_lines" in diag_out,
+   f"diagnostics_view returns structured snapshot ({list(diag_out)})")
+
 # ---- hiccups and real errors
 ok(loop.hiccup(Exception("Page.wait_for_timeout: Target page, context or browser has been closed")).startswith("Browser:"), "the browser closing: a calm note")
 ok(loop.hiccup(RuntimeError("couldn't check the sign-in (HTTP 0)")).startswith("Network:"), "no connection: a calm note")

@@ -799,6 +799,44 @@ def users_view():
     return _attach_social_status(people, state)
 
 
+def diagnostics_view():
+    """Secret-free runtime diagnostics for troubleshooting Companion, sign-in, and round errors."""
+    state = bot.read_json(bot.STATE_FILE)
+    handle = _relay_handle()
+    comp = relay.status(handle) if (relay.active() and handle) else None
+    now = time.time()
+    comp_out = None
+    if isinstance(comp, dict):
+        seen_at = comp.get("seen_at")
+        comp_out = {
+            "connected": bool(comp.get("connected")),
+            "tab_open": bool(comp.get("tab_open")),
+            "cf_blocked": bool(comp.get("cf_blocked")),
+            "remilia_handle": comp.get("remilia_handle"),
+            "seen_age_s": round(max(0.0, now - seen_at), 1) if bot.is_number(seen_at) else None,
+        }
+    lines = log_lines()
+    entries = log_entries(lines, set())
+    problems = [{"at": e["at"], "text": e["text"], "quiet": bool(e.get("quiet"))} for e in entries if e["kind"] == "problem"][-25:]
+    recent = [{"at": when, "text": text, "kind": kind_of(text)} for when, text in lines[-25:]]
+    rest_until = state.get("rest_until")
+    return {
+        "at": now,
+        "handle": state.get("handle"),
+        "relay_active": relay.active(),
+        "companion": comp_out,
+        "health": {
+            "needs_login": bool(state.get("needs_login")),
+            "rounds_failed": state.get("rounds_failed", 0),
+            "rest_until": rest_until if bot.is_number(rest_until) else 0,
+            "rest_in_s": round(max(0.0, rest_until - now), 1) if bot.is_number(rest_until) and rest_until > now else 0,
+            "bot_status": bot.read_json(bot.STATUS_FILE),
+        },
+        "recent_problems": problems,
+        "last_log_lines": recent,
+    }
+
+
 _feed_started = False
 _feed_start_lock = threading.Lock()
 
@@ -2185,6 +2223,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/companion/status":
             comp_h = _relay_handle()
             body, kind = json.dumps((relay.status(comp_h) if comp_h else None) or {"companion_mode": False}).encode(), "application/json"
+        elif self.path == "/api/diagnostics":
+            body, kind = json.dumps(diagnostics_view()).encode(), "application/json"
         elif self.path in ("/api/trophies", "/api/trophies?fresh=1"):
             body, kind = json.dumps(trophy_case(fresh=self.path.endswith("fresh=1"))).encode(), "application/json"
         elif (trophy := TROPHY_ICON.match(self.path)) and (body := trophy_picture(int(trophy[1]))):

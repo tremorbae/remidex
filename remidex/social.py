@@ -181,11 +181,23 @@ def poke(site, friend, next_poke_at):
     for attempt in range(MAX_RETRIES + 1):
         status, body = site.api("POST", f"/api/users/{quoted}/poke")
         if 200 <= status < 300:
+            soft_err = isinstance(body, dict) and (
+                body.get("success") is False
+                or body.get("ok") is False
+                or (isinstance(body.get("error"), str) and bool(body["error"].strip()))
+            )
+            if soft_err:
+                log(f"~{friend}: failed with soft error ({http_error(status, body)})")
+                return "failed"
             next_poke_at[friend] = time.time() + COOLDOWN + 5
             return "poked"
 
         if status == 401 and attempt < MAX_RETRIES:
-            site.restore_sign_in()
+            site._check_reason = f"poke({friend}) HTTP 401"
+            try:
+                site.restore_sign_in()
+            finally:
+                site._check_reason = None
             continue
         if status == 429:
             # Either this friend's 24h cooldown or a general rate limit; check once without amplifying 429s.
@@ -198,11 +210,13 @@ def poke(site, friend, next_poke_at):
             if profile_status not in (0, 403, 429) and attempt == 0:
                 site.wait(RATE_LIMIT_BACKOFF)
                 continue
-            log(f"~{friend}: rate limited (HTTP 429); backing off.")
+            log(f"~{friend}: rate limited (HTTP 429); backing off. [{http_error(status, body)}]")
             next_poke_at[friend] = time.time() + 300
             return "failed"
 
-        log(f"~{friend}: failed with {http_error(status, body)}")
+        diag = getattr(site, "last_diag", None)
+        extra = f" via={diag['via']} auth={diag.get('auth_src') or 'none'}{'(expired)' if diag.get('auth_expired') else ''}" if isinstance(diag, dict) and diag.get("via") else ""
+        log(f"~{friend}: failed with {http_error(status, body)}{extra}")
         cf_hit = status == 403 and isinstance(body, dict) and bool(body.get("cf_challenge"))
         if status != 0 and not cf_hit:
             next_poke_at[friend] = time.time() + FAILED_RETRY
@@ -388,7 +402,11 @@ def poke_next(site, state, settings):
     """Pokes one person: the friend whose cooldown ended longest ago, or else someone else who is due
     (or, with friends_first off, anyone due at random).
     Returns when the poke was sent (with pokes on manual: the friend request), or None if nobody was poked."""
-    handle = norm_handle(site.require_sign_in())
+    site._check_reason = "poke_next"
+    try:
+        handle = norm_handle(site.require_sign_in())
+    finally:
+        site._check_reason = None
     if norm_handle(state.get("handle")) != handle:
         # First run, or signed in as someone else: start a fresh schedule.
         state.clear()

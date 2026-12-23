@@ -151,6 +151,47 @@ def _parse_api_payload(raw_bytes):
         return {"_raw_text": clean[:1000]} if clean else None
 
 
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/]+=*")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+
+
+def _redact_snippet(value, limit=140):
+    """Short single-line summary of an API body with Bearer tokens and JWTs scrubbed."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        try:
+            text = json.dumps(value, separators=(",", ":"))
+        except (TypeError, ValueError):
+            text = str(value)
+    else:
+        text = str(value)
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    text = _JWT_RE.sub("[jwt]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return (text[:limit] + "...") if len(text) > limit else text
+
+
+def format_diag(diag):
+    """Formats a Site.last_diag dict into a compact, secret-free diagnostic string."""
+    if not isinstance(diag, dict) or not diag.get("path"):
+        return ""
+    bits = [f"{diag.get('method') or 'GET'} {diag['path']} -> HTTP {diag.get('status', 0)}"]
+    if diag.get("via"):
+        bits.append(f"via={diag['via']}")
+    if diag.get("auth_src"):
+        bits.append(f"auth={diag['auth_src']}{'(expired)' if diag.get('auth_expired') else ''}")
+    if isinstance(diag.get("ms"), (int, float)):
+        bits.append(f"ms={int(diag['ms'])}")
+    if diag.get("err"):
+        bits.append(f"err={diag['err']}")
+    if diag.get("tab_err"):
+        bits.append(f"tab_err={diag['tab_err']}")
+    if diag.get("body"):
+        bits.append(f"body={diag['body']}")
+    return " ".join(bits)
+
+
 class Site:
     """An HTTP client session with remilia.net, with persistent cookies and sign-in."""
 
@@ -159,6 +200,7 @@ class Site:
         self.direct = bool(direct)
         self.cookies = {}
         self.look = None
+        self.last_diag = None
         self._step = None
         self._otp_context = None
         self._sent_codes = []
@@ -215,10 +257,25 @@ class Site:
             req_headers = {"Accept": "application/json"}
             if body is not None:
                 req_headers["Content-Type"] = "application/json"
+            t0 = time.monotonic()
             status, resp_hdrs, raw_bytes, cf, err = relay.request(
                 self._relay_handle(), method, url, body=body, headers=req_headers, timeout=max(35, int(timeout))
             )
+            rmeta = relay.last_meta()
             lower_hdrs = {str(k).lower(): str(v) for k, v in (resp_hdrs or {}).items()}
+            parsed_body = _parse_api_payload(raw_bytes)
+            self.last_diag = {
+                "method": method,
+                "path": (parsed.path or url)[:100],
+                "status": 403 if cf else status,
+                "via": rmeta.get("via"),
+                "ms": rmeta.get("ms") if isinstance(rmeta.get("ms"), (int, float)) else int((time.monotonic() - t0) * 1000),
+                "auth_src": rmeta.get("auth_src"),
+                "auth_expired": bool(rmeta.get("auth_expired")),
+                "tab_err": _redact_snippet(rmeta.get("tab_err"), 80) if rmeta.get("tab_err") else "",
+                "err": _redact_snippet(err, 80) if err else ("cf_challenge" if cf else ""),
+                "body": _redact_snippet(parsed_body),
+            }
             if cf:
                 note_health(0)
                 return 403, lower_hdrs, {"error": "Cloudflare check required in Chrome on www.remilia.net", "cf_challenge": True}
@@ -226,7 +283,7 @@ class Site:
                 note_health(0)
                 return 0, lower_hdrs, {"error": err}
             note_health(status)
-            return status, lower_hdrs, _parse_api_payload(raw_bytes)
+            return status, lower_hdrs, parsed_body
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
@@ -258,8 +315,10 @@ class Site:
                     if status == 401 and _retry_auth and not is_oidc and self.cookies.get("refreshToken"):
                         if self.refresh_token():
                             return self.api_full(method, path, body, _retry_auth=False, timeout=timeout)
+                    parsed_body = _parse_api_payload(raw)
+                    self.last_diag = {"method": method, "path": (parsed.path or url)[:100], "status": status, "via": "direct", "body": _redact_snippet(parsed_body)}
                     note_health(status)
-                    return status, lower_hdrs, _parse_api_payload(raw)
+                    return status, lower_hdrs, parsed_body
             except urllib.error.HTTPError as e:
                 if same_origin:
                     self._update_cookies(e.headers)
@@ -268,9 +327,12 @@ class Site:
                 if e.code == 401 and _retry_auth and not is_oidc and self.cookies.get("refreshToken"):
                     if self.refresh_token():
                         return self.api_full(method, path, body, _retry_auth=False, timeout=timeout)
+                parsed_body = _parse_api_payload(raw)
+                self.last_diag = {"method": method, "path": (parsed.path or url)[:100], "status": e.code, "via": "direct", "body": _redact_snippet(parsed_body)}
                 note_health(e.code)
-                return e.code, lower_hdrs, _parse_api_payload(raw)
-            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError):
+                return e.code, lower_hdrs, parsed_body
+            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError) as exc:
+                self.last_diag = {"method": method, "path": (parsed.path or url)[:100], "status": 0, "via": "direct", "err": _redact_snippet(f"{type(exc).__name__}: {exc}", 100)}
                 note_health(0)
                 if method not in ("GET", "HEAD"):
                     return 0, {}, None  # a craft, poke or claim may have gone through: never duplicate mutating calls
@@ -289,7 +351,7 @@ class Site:
         """Sends an API request returning (status, headers, body); reloads session once on 401."""
         status, hdrs, answer = self.api_full(method, path, body, timeout=timeout)
         if status == 401:
-            self.restore_sign_in()
+            self.restore_sign_in(reason=format_diag(self.last_diag) or f"{method} {path} -> HTTP 401")
             status, hdrs, answer = self.api_full(method, path, body, timeout=timeout)
         return status, hdrs, answer
 
@@ -297,7 +359,7 @@ class Site:
         """Sends an API request; if 401 is returned, reloads cookies/session and tries once more."""
         status, answer = self.api(method, path, body)
         if status == 401:
-            self.restore_sign_in()
+            self.restore_sign_in(reason=format_diag(self.last_diag) or f"{method} {path} -> HTTP 401")
             status, answer = self.api(method, path, body)
         return status, answer
 
@@ -323,7 +385,25 @@ class Site:
                 return None, status
             time.sleep(2)
 
-    def require_sign_in(self):
+    def _diag_suffix(self, st=None, reason=None):
+        parts = []
+        if reason:
+            parts.append(f"step={reason}")
+        who = format_diag(self.last_diag)
+        if who:
+            parts.append(f"check={who}")
+        if isinstance(st, dict):
+            seen_age = int(max(0, time.time() - st["seen_at"])) if isinstance(st.get("seen_at"), (int, float)) else None
+            hub = f"conn={bool(st.get('connected'))} tab={'open' if st.get('tab_open') else 'closed'} cf={bool(st.get('cf_blocked'))}"
+            if st.get("remilia_handle"):
+                hub += f" handle=~{st['remilia_handle']}"
+            if seen_age is not None:
+                hub += f" seen={seen_age}s"
+            parts.append(f"hub({hub})")
+        return f" [{'; '.join(parts)}]" if parts else ""
+
+    def require_sign_in(self, reason=None):
+        reason = reason or getattr(self, "_check_reason", None)
         handle, status = self.signed_in_handle(wait=3)
         if not handle and status == 401 and (self.direct or not relay.active()) and self.cookies.get("refreshToken") and self.refresh_token():
             handle, status = self.signed_in_handle(wait=3)
@@ -333,22 +413,25 @@ class Site:
             return handle
         if not self.direct and relay.active():
             st = relay.status(self._relay_handle())
+            suffix = self._diag_suffix(st=st, reason=reason)
             if (st and st.get("cf_blocked")) or status == 403:
-                raise RuntimeError("RemiliaNET needs a Cloudflare check in your Chrome browser — open www.remilia.net and refresh")
+                raise RuntimeError(f"RemiliaNET needs a Cloudflare check in your Chrome browser — open www.remilia.net and refresh{suffix}")
             if not st or not st.get("connected") or status == 0:
-                raise RuntimeError("Browser companion offline — open Chrome with the RemiDex extension")
+                raise RuntimeError(f"Browser companion offline — open Chrome with the RemiDex extension{suffix}")
             if status == 401:
-                raise RuntimeError("Sign in to www.remilia.net in Chrome so RemiDex Companion can act")
-            raise RuntimeError(f"couldn't check the sign-in via Companion (HTTP {status})")
+                raise RuntimeError(f"Sign in to www.remilia.net in Chrome so RemiDex Companion can act{suffix}")
+            raise RuntimeError(f"couldn't check the sign-in via Companion (HTTP {status}){suffix}")
+        suffix = self._diag_suffix(reason=reason)
         if status == 401 or not self.cookies:
             raise NeedsLogin("the website isn't signed in any more")
-        raise RuntimeError(f"couldn't check the sign-in (HTTP {status})")
+        raise RuntimeError(f"couldn't check the sign-in (HTTP {status}){suffix}")
 
-    def restore_sign_in(self):
+    def restore_sign_in(self, reason=None):
+        reason = reason or getattr(self, "_check_reason", None)
         self.load_cookies()
         if (self.direct or not relay.active()) and self.cookies.get("refreshToken"):
             self.refresh_token()
-        self.require_sign_in()
+        self.require_sign_in(reason=reason or "restore_sign_in")
 
     def refresh_token(self):
         """Refreshes the authToken using the saved refreshToken."""

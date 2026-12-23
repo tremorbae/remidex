@@ -1,5 +1,5 @@
 importScripts("shared.js");
-const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge: looksCf} = globalThis.RemiDexShared;
+const {b64ToBytes, bytesToB64, isBinaryType, looksCfChallenge: looksCf, jwtMeta} = globalThis.RemiDexShared;
 
 const ALARM_NAME = "remidex_companion_keepalive";
 let cfg = null;  // {origin, handle, token}
@@ -113,17 +113,27 @@ async function readCookieToken() {
 }
 
 async function executeFetchInSw(job) {
+  const t0 = Date.now();
+  let authSrc = "none";
+  let authExpired = false;
   try {
     const parsed = new URL(String(job.url || ""));
     if (parsed.protocol !== "https:" || (parsed.hostname !== "remilia.net" && !parsed.hostname.endsWith(".remilia.net"))) {
-      return {status: 403, error: "disallowed_host"};
+      return {status: 403, error: "disallowed_host", meta: {via: "sw", ms: Date.now() - t0, auth_src: authSrc, auth_expired: authExpired}};
     }
     const headers = new Headers(job.headers || {});
     headers.delete("User-Agent");
     headers.delete("Cookie");
-    if (!headers.has("Authorization") && (parsed.hostname === "www.remilia.net" || parsed.hostname === "remilia.net")) {
+    if (headers.has("Authorization")) {
+      authSrc = "header";
+    } else if (parsed.hostname === "www.remilia.net" || parsed.hostname === "remilia.net") {
       const tok = await readCookieToken();
-      if (tok) headers.set("Authorization", "Bearer " + tok);
+      if (tok) {
+        const jm = jwtMeta(tok);
+        authSrc = "cookie";
+        authExpired = jm.expired;
+        if (!jm.expired) headers.set("Authorization", "Bearer " + tok);
+      }
     }
     const method = String(job.method || "GET").toUpperCase();
     const init = {method, credentials: "include", headers};
@@ -137,16 +147,17 @@ async function executeFetchInSw(job) {
     const res = await fetch(parsed.toString(), init);
     const respHeaders = {};
     res.headers.forEach((v, k) => { respHeaders[k] = v; });
+    const meta = {via: "sw", ms: Date.now() - t0, auth_src: authSrc, auth_expired: authExpired};
     const ct = res.headers.get("content-type") || "";
     if (isBinaryType(ct)) {
       const buf = new Uint8Array(await res.arrayBuffer());
       const cfBin = looksCf(res.status, respHeaders, "");
-      return {status: res.status, headers: respHeaders, body_b64: bytesToB64(buf), cf_challenge: cfBin};
+      return {status: res.status, headers: respHeaders, body_b64: bytesToB64(buf), cf_challenge: cfBin, meta};
     }
     const text = await res.text();
-    return {status: res.status, headers: respHeaders, text, cf_challenge: looksCf(res.status, respHeaders, text.slice(0, 32768))};
+    return {status: res.status, headers: respHeaders, text, cf_challenge: looksCf(res.status, respHeaders, text.slice(0, 32768)), meta};
   } catch (e) {
-    return {status: 0, error: String(e && e.message ? e.message : e)};
+    return {status: 0, error: String(e && e.message ? e.message : e), meta: {via: "sw", ms: Date.now() - t0, auth_src: authSrc, auth_expired: authExpired}};
   }
 }
 
@@ -176,9 +187,12 @@ async function handleJob(job) {
     const isMutating = method !== "GET" && method !== "HEAD";
     const missingReceiver = lastErrMsg.includes("Receiving end does not exist") || lastErrMsg.includes("Could not establish connection");
     if (dispatchedToTab && isMutating && !missingReceiver) {
-      result = {status: 0, error: "tab_closed_mid_request"};
+      result = {status: 0, error: "tab_closed_mid_request", meta: {via: "tab", tab_err: lastErrMsg.slice(0, 100)}};
     } else {
       result = await executeFetchInSw(job);
+      if (lastErrMsg && result && typeof result === "object") {
+        result.meta = {...(result.meta || {}), tab_err: lastErrMsg.slice(0, 100)};
+      }
     }
   }
   if (result.cf_challenge) {
@@ -439,6 +453,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       state.cf_blocked = Boolean(msg.cf_blocked);
       if (msg.remilia_handle !== undefined) state.remilia_handle = msg.remilia_handle || null;
       if (msg.gift !== undefined) state.gift = msg.gift || null;
+      if (msg.whoami_error) state.last_error = String(msg.whoami_error).slice(0, 140);
+      else if (msg.whoami_error === null && state.last_error && state.last_error.startsWith("whoami ")) state.last_error = null;
       saveState();
       updateBadge();
       sendHello();
