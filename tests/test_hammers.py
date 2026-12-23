@@ -87,4 +87,22 @@ ok(pb.next_craft(smash, True, settings("moss", tin_hammer=False), {}) is None an
    "off: the smash waits for a hammer, and the dashboard says why")
 plan = pb.plan_make(smash, True, make("moss"), book, catalog, forge=False)
 ok(not any(s.get("out") == "hammer_t1" for s in plan.steps), "and the plan doesn't forge one")
+
+# ---- craft_console omits Auto Junk Cubes and Auto Tin Hammer side crafts from now and done
+jc_step = (pb.JUNK_CUBE_CRAFT, pb.ASSEMBLE, ["bottle_cap", "button"], "", pb.SACRIFICE, "junk_cube_t1", 0)
+th_step = (pb.TIN_HAMMER_CRAFT, pb.ASSEMBLE, ["junk_cube_t1", "junk_cube_t1"], "", pb.SACRIFICE, "hammer_t1", 0)
+st_log = {"task_logs": {pb.task_id("make", settings("moss")): {
+    "count": 3, "made": 3,
+    "done": [
+        [10.0, "Assemble Bottle Cap + Button", "Junk Cube", "Junk Cube", 0],
+        [20.0, "Assemble Junk Cube + Junk Cube", "Tin Hammer", "Tin Hammer", 0],
+        [30.0, "Assemble Nectar + Ladybug", "Monarch", "Monarch", 0],
+    ],
+}}}
+c_on = dashboard.craft_console(smash, True, {**settings("moss", tin_hammer=True), "junk_cubes": True}, st_log, jc_step, {"make": "Moss"})
+c_th = dashboard.craft_console(smash, True, {**settings("moss", tin_hammer=True), "junk_cubes": True}, st_log, th_step, {"make": "Moss"})
+c_off = dashboard.craft_console(smash, True, {**settings("moss", tin_hammer=False), "junk_cubes": False}, st_log, jc_step, {"make": "Moss"})
+ok(c_on["now"] is None and c_th["now"] is None, "craft_console omits active Auto Junk Cubes and Auto Tin Hammer side crafts")
+ok([d[2] for d in c_on["done"]] == ["Monarch"] and c_on["count"] == 1, f"craft_console hides Junk Cube and Tin Hammer when auto switches are on ({c_on['done']}, count={c_on['count']})")
+ok([d[2] for d in c_off["done"]] == ["Junk Cube", "Tin Hammer", "Monarch"] and c_off["count"] == 3, "craft_console keeps them when auto switches are off")
 ok.done()

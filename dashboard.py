@@ -1418,17 +1418,18 @@ def craft_console(bag, slot3, settings, state, step, titles):
     now = None
     if step and focus == kind:
         label, mode, items, hammer, sacrifice, aim, source = step
-        what, how = bot.describe_craft(bag, mode, items, hammer, sacrifice)
-        now = {"what": what, "out": name(aim), "how": how.strip(" ()"), "side": bool(bot.side_craft(settings, label)),
-               "waiting": source == 2}  # (made for a waiting step: see bot.ready_crafts)
+        if not bot.side_craft(settings, label):
+            what, how = bot.describe_craft(bag, mode, items, hammer, sacrifice)
+            now = {"what": what, "out": name(aim), "how": how.strip(" ()"), "side": False,
+                   "waiting": source == 2}  # (made for a waiting step: see bot.ready_crafts)
     key = json.dumps([bag.items, slot3, task, settings.get("make"), settings.get("goal_again"), step and [*step[:3], step[6]], bot.craft_stats() and bot._STATS["at"], bot._REMOVED["at"],
-                      settings.get("locked"), settings.get("hammer_off"), settings.get("sacrifice"), settings.get("tin_hammer"), sorted(bag.cards), int(time.time() // 600)], sort_keys=True, default=str)
+                      settings.get("locked"), settings.get("hammer_off"), settings.get("sacrifice"), settings.get("junk_cubes"), settings.get("tin_hammer"), sorted(bag.cards), int(time.time() // 600)], sort_keys=True, default=str)
     if _console["for"] != key:
         build = (lambda hunted: bot.plan_make(spare, slot3, settings["make"], book, catalog, hunted, sacrifice=bot.sacrifice_kept(settings),
                                                   forge=settings["tin_hammer"])) if kind == "make" else \
             (lambda hunted: bot.plan_goal(bag, slot3, settings, book, catalog, hunted))
         plan = build(bot.HUNTED_COST)
-        steps, mark = [], step if now and not now["side"] else None
+        steps, mark = [], step if now else None
         for s in plan.steps:
             if s.get("unlock"):
                 steps.append({"unlock": True})
@@ -1437,7 +1438,16 @@ def craft_console(bag, slot3, settings, state, step, titles):
             mark = None if here else mark
             steps.append({**step_view(s), "now": here, "long": bot.long_shot(book["recipes"][s["recipe"]])})  # (done after the sure steps)
         _console.update({"for": key, "steps": steps[:PLAN_STEPS], "more": max(0, len(steps) - PLAN_STEPS), "held": held_plans(plan.steps, spare, slot3, book, catalog)})
-    return {"task": kind, "title": titles[kind], "paused": focus != kind, "done": aimed(record.get("done", []), bag, book, catalog), "count": record.get("count", 0), "made": bot.made_count(record) if record else 0,
+    raw_done = aimed(record.get("done", []), bag, book, catalog)
+    skip_made = set()
+    if settings.get("junk_cubes"):
+        skip_made.add(name("junk_cube_t1"))
+    if settings.get("tin_hammer", True):
+        skip_made.add(name("hammer_t1"))
+    shown_done = [entry for entry in raw_done if not (len(entry) > 2 and entry[2] in skip_made)] if skip_made else raw_done
+    dropped = len(raw_done) - len(shown_done)
+    shown_count = max(len(shown_done), record.get("count", 0) - dropped)
+    return {"task": kind, "title": titles[kind], "paused": focus != kind, "done": shown_done, "count": shown_count, "made": bot.made_count(record) if record else 0,
             "now": now, "steps": _console["steps"], "more": _console["more"], "held": _console["held"]}
 
 

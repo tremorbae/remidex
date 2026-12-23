@@ -2607,7 +2607,7 @@ function renderConsole(g) {
       ...withIcons(made ? `${what} → ${made}` : aim ? `${what} → ${aim}: smash failed` : `${what}: smash failed`),
       broke(t, what) ? el("span", {className: "brk", textContent: " · hammer shattered"}) : "", source === 2 ? waitingMark() : ""], ++n);
     if (!c.done.length) ln("ok", "·", "Nothing done yet");
-    here = c.now ? ln("now", "▶", ["Now: ", ...withIcons(`${c.now.what} → ${c.now.out}`), c.now.side ? " (Auto Junk Cubes)" : "", c.now.waiting ? waitingMark() : ""], ++n)
+    here = (c.now && !c.now.side) ? ln("now", "▶", ["Now: ", ...withIcons(`${c.now.what} → ${c.now.out}`), c.now.waiting ? waitingMark() : ""], ++n)
       : c.paused ? ln("wait", "❚❚", "Paused: press ▶ play on its tab") : ln("wait", "…", craftStatus(g)[0]);
     const next = nextStep(c);  // the next step, in yellow; ones with options picked, in blue
     for (const s of c.steps) {
